@@ -3,6 +3,7 @@ local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
+local TeleportService = game:GetService("TeleportService")
 local VirtualUser = game:GetService("VirtualUser")
 local localPlayer = Players.LocalPlayer
 
@@ -197,6 +198,7 @@ local App = {
 	moveSpeedEnabled = false,
 	motionBlurEnabled = false,
 	motionBlurStrength = 12,
+	antiAutoRejoinEnabled = false,
 	antiAfkEnabled = false,
 	diamondFarmEnabled = false,
 	autoClaimRewardsEnabled = false,
@@ -248,6 +250,16 @@ local function setMotionBlurEnabled(enabled: boolean)
 			motionBlurEffect = nil
 		end
 	end
+end
+
+local function queueEnvixHubReexecute()
+	local queueFunction = rawget(getgenv and getgenv() or _G, "queue_on_teleport")
+		or (type(syn) == "table" and syn.queue_on_teleport)
+	if type(queueFunction) ~= "function" then
+		return false
+	end
+	local queuedSource = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/Ex1stabl3/PSXMENU/refs/heads/main/PsxFull"))()'
+	return pcall(queueFunction, queuedSource)
 end
 
 local function isLowVfxDebrisTarget(instance: Instance): boolean
@@ -3122,6 +3134,21 @@ end
 
 if miscTab and type(miscTab.CreateToggle) == "function" then
 	pcall(function()
+		miscTab:CreateSection({ name = "Session" })
+	end)
+	pcall(function()
+		miscTab:CreateToggle({
+			Name = "Anti Auto Rejoin",
+			Flag = "Misc_AntiAutoRejoin",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					App.antiAutoRejoinEnabled = value == true
+				end
+			end,
+		})
+	end)
+	pcall(function()
 		miscTab:CreateSection({ name = "Motion Blur" })
 	end)
 	pcall(function()
@@ -3470,6 +3497,19 @@ local antiAfkFarmJumpLoop = task.spawn(function()
 	end
 end)
 
+local antiAutoRejoinLoop = task.spawn(function()
+	while App.alive do
+		task.wait(300)
+		if not App.alive or not App.antiAutoRejoinEnabled then
+			continue
+		end
+		queueEnvixHubReexecute()
+		pcall(function()
+			TeleportService:Teleport(game.PlaceId, localPlayer)
+		end)
+	end
+end)
+
 local autoTripleCoinsLoop = task.spawn(function()
 	runAutoBoostLoop("Triple Coins", function()
 		return App.autoTripleCoinsEnabled
@@ -3504,7 +3544,14 @@ local autoHatchLoop = task.spawn(function()
 			if targetEggId then
 				local eggToHatch = targetEggId
 				task.spawn(function()
-					requestHatch(eggToHatch)
+					local network = ReplicatedStorage:FindFirstChild("Network")
+					local hatchRemote = network and network:FindFirstChild("Buy Egg")
+					if hatchRemote and hatchRemote:IsA("RemoteFunction") then
+						local idArg, arg2, arg3 = getFastHatchArgs(eggToHatch)
+						pcall(function()
+							hatchRemote:InvokeServer(idArg, arg2, arg3)
+						end)
+					end
 				end)
 			end
 			task.wait(math.max(0.01, tonumber(App.fastHatchDelay) or 0.12))
@@ -3697,6 +3744,7 @@ App.onCleanup(function()
 	pcall(task.cancel, zoneScanLoop)
 	pcall(task.cancel, speedKeepAliveLoop)
 	pcall(task.cancel, antiAfkFarmJumpLoop)
+	pcall(task.cancel, antiAutoRejoinLoop)
 	pcall(task.cancel, autoTripleCoinsLoop)
 	pcall(task.cancel, autoTripleDamageLoop)
 	pcall(task.cancel, autoClaimPlaytimeLoop)

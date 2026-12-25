@@ -2,6 +2,7 @@ local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
 local VirtualUser = game:GetService("VirtualUser")
 local localPlayer = Players.LocalPlayer
 
@@ -106,6 +107,9 @@ local COIN_PRIORITY_RANK: { [string]: number } = {
 	["Cubes"] = 9,
 	["Fruits"] = 10,
 	["Candy Canes"] = 11,
+	["World Pink Lucky Block"] = 12,
+	["World Blue Lucky Block"] = 13,
+	["World Yellow Lucky Block"] = 14,
 }
 
 local FARMING_MODES: { string } = {
@@ -121,6 +125,9 @@ local COIN_CLASSIFY_RULES: { { keyword: string, category: string } } = {
 	{ keyword = "crate", category = "Crate" },
 	{ keyword = "present", category = "Present" },
 	{ keyword = "candy cane", category = "Candy Canes" },
+	{ keyword = "world pink lucky block", category = "World Pink Lucky Block" },
+	{ keyword = "world blue lucky block", category = "World Blue Lucky Block" },
+	{ keyword = "world yellow lucky block", category = "World Yellow Lucky Block" },
 	{ keyword = "rainbow fruit", category = "Fruits" },
 	{ keyword = "apple", category = "Fruits" },
 	{ keyword = "banana", category = "Fruits" },
@@ -155,6 +162,14 @@ local FAST_HATCH_ZONES: { string } = {
 	"Other",
 }
 
+local GO_TO_ZONE_OPTIONS: { string } = {
+	"Spawn",
+	"Christmas",
+	"Fantasy",
+	"Diamond Mine",
+	"Lucky Block Event",
+}
+
 local function isTargetFastHatchGame(): boolean
 	return game.GameId == FAST_HATCH_GAME_ID
 end
@@ -178,12 +193,15 @@ local App = {
 	autoCollectOrbsEnabled = false,
 	autoCollectLootbagsEnabled = false,
 	moveSpeedEnabled = false,
+	motionBlurEnabled = false,
+	motionBlurStrength = 12,
 	antiAfkEnabled = false,
 	diamondFarmEnabled = false,
 	autoClaimRewardsEnabled = false,
 	autoTripleCoinsEnabled = false,
 	autoTripleDamageEnabled = false,
 	targetWalkSpeed = 32,
+	goToZone = "Spawn",
 	selectedZone = "All",
 	selectedEgg = "",
 	selectedEnchant = "",
@@ -198,6 +216,37 @@ local vfxFeaturesDisabledForThisGame = game.GameId == VFX_FEATURES_DISABLED_GAME
 	or game.PlaceId == VFX_FEATURES_DISABLED_GAME_ID
 
 local lowVfxDescendantAdded: RBXScriptConnection? = nil
+local motionBlurEffect: BlurEffect? = nil
+
+local function setMotionBlurStrength(value: number)
+	App.motionBlurStrength = math.clamp(value, 0, 56)
+	if motionBlurEffect and motionBlurEffect.Parent then
+		motionBlurEffect.Size = App.motionBlurStrength
+	end
+end
+
+local function setMotionBlurEnabled(enabled: boolean)
+	App.motionBlurEnabled = enabled == true
+	if App.motionBlurEnabled then
+		if not motionBlurEffect or not motionBlurEffect.Parent then
+			local existing = Lighting:FindFirstChild("EnvixHub_MotionBlur")
+			if existing and existing:IsA("BlurEffect") then
+				motionBlurEffect = existing
+				motionBlurEffect.Size = App.motionBlurStrength
+			else
+				motionBlurEffect = Instance.new("BlurEffect")
+				motionBlurEffect.Name = "EnvixHub_MotionBlur"
+				motionBlurEffect.Size = App.motionBlurStrength
+				motionBlurEffect.Parent = Lighting
+			end
+		end
+	else
+		if motionBlurEffect then
+			motionBlurEffect:Destroy()
+			motionBlurEffect = nil
+		end
+	end
+end
 
 local function isLowVfxDebrisTarget(instance: Instance): boolean
 	local name = string.lower(instance.Name)
@@ -2650,6 +2699,76 @@ if farmTab and type(farmTab.CreateToggle) == "function" then
 end
 
 -- Player Tab
+if playerTab and type(playerTab.CreateDropdown) == "function" then
+	pcall(function()
+		playerTab:CreateSection("Go to Zone")
+	end)
+	pcall(function()
+		playerTab:CreateDropdown({
+			Name = "Zone",
+			Flag = "Player_GoToZone",
+			Options = GO_TO_ZONE_OPTIONS,
+			CurrentOption = {},
+			MultipleOptions = false,
+			Callback = function(option: any)
+				if not App.alive then
+					return
+				end
+				local chosen = if typeof(option) == "table"
+					then tostring(option[1] or "")
+					else tostring(option or "")
+				if chosen == "" then
+					return
+				end
+				App.goToZone = chosen
+			end,
+		})
+	end)
+	if type(playerTab.CreateButton) == "function" then
+		pcall(function()
+			playerTab:CreateButton({
+				Name = "Teleport",
+				Callback = function()
+					if not App.alive or App.goToZone == "" then
+						return
+					end
+					local network = ReplicatedStorage:FindFirstChild("Network")
+					local lib = getLibrary()
+					local worldCmds = lib and lib.WorldCmds
+					if App.goToZone == "Lucky Block Event" then
+						local requestWorld = network and network:FindFirstChild("Request World")
+						if requestWorld and requestWorld:IsA("RemoteFunction") then
+							pcall(function()
+								requestWorld:InvokeServer(App.goToZone)
+							end)
+						end
+						if worldCmds and type(worldCmds.Load) == "function" then
+							pcall(function()
+								worldCmds.Load(App.goToZone)
+							end)
+						end
+						return
+					end
+					local requestCannon = network and network:FindFirstChild("Request Cannon Launch")
+					if not requestCannon or not requestCannon:IsA("RemoteFunction") then
+						return
+					end
+					local ok, allowed = pcall(function()
+						return requestCannon:InvokeServer(App.goToZone)
+					end)
+					if ok and allowed == true then
+						if worldCmds and type(worldCmds.Load) == "function" then
+							pcall(function()
+								worldCmds.Load(App.goToZone)
+							end)
+						end
+					end
+				end,
+			})
+		end)
+	end
+end
+
 if playerTab and type(playerTab.CreateToggle) == "function" then
 	pcall(function()
 		playerTab:CreateToggle({
@@ -2701,6 +2820,7 @@ local function killEverything()
 	App.alive = false
 	setPotatoModeEnabled(false)
 	setLowVfxEnabled(false)
+	setMotionBlurEnabled(false)
 	stopOrbStickTracking(true)
 	restoreLootbagCollisions()
 	App.antiAfkEnabled = false
@@ -2913,6 +3033,40 @@ if miscTab and type(miscTab.CreateToggle) == "function" then
 			end,
 		})
 	end)
+end
+
+if miscTab and type(miscTab.CreateToggle) == "function" then
+	pcall(function()
+		miscTab:CreateSection({ name = "Motion Blur" })
+	end)
+	pcall(function()
+		miscTab:CreateToggle({
+			Name = "Enabled",
+			Flag = "Misc_MotionBlur",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					setMotionBlurEnabled(value == true)
+				end
+			end,
+		})
+	end)
+	if type(miscTab.CreateSlider) == "function" then
+		pcall(function()
+			miscTab:CreateSlider({
+				Name = "Intensity",
+				Flag = "Misc_MotionBlurIntensity",
+				Range = { 0, 56 },
+				Increment = 1,
+				CurrentValue = App.motionBlurStrength,
+				Callback = function(value: number)
+					if App.alive then
+						setMotionBlurStrength(value)
+					end
+				end,
+			})
+		end)
+	end
 end
 
 if miscTab and type(miscTab.CreateToggle) == "function" and not vfxFeaturesDisabledForThisGame then

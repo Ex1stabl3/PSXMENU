@@ -252,13 +252,38 @@ local function setMotionBlurEnabled(enabled: boolean)
 	end
 end
 
-local function queueEnvixHubReexecute()
+local function queueEnvixHubReexecute(savedPosition: Vector3?)
 	local queueFunction = rawget(getgenv and getgenv() or _G, "queue_on_teleport")
 		or (type(syn) == "table" and syn.queue_on_teleport)
 	if type(queueFunction) ~= "function" then
 		return false
 	end
-	local queuedSource = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/Ex1stabl3/PSXMENU/refs/heads/main/PsxFull"))()'
+	local positionSource = "nil"
+	if savedPosition then
+		positionSource = string.format(
+			"Vector3.new(%.6f, %.6f, %.6f)",
+			savedPosition.X,
+			savedPosition.Y,
+			savedPosition.Z
+		)
+	end
+	local queuedSource = string.format([[
+local __envixSavedPosition = %s
+task.spawn(function()
+	if not __envixSavedPosition then return end
+	if not game:IsLoaded() then game.Loaded:Wait() end
+	local __envixPlayer = game:GetService("Players").LocalPlayer
+	local __envixCharacter = __envixPlayer.Character or __envixPlayer.CharacterAdded:Wait()
+	local __envixRoot = __envixCharacter:WaitForChild("HumanoidRootPart", 30)
+	if __envixRoot then
+		task.wait(20)
+		if __envixRoot.Parent then
+			__envixRoot.CFrame = CFrame.new(__envixSavedPosition) * (__envixRoot.CFrame - __envixRoot.Position)
+		end
+	end
+end)
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Ex1stabl3/PSXMENU/refs/heads/main/PsxFull"))()
+]], positionSource)
 	return pcall(queueFunction, queuedSource)
 end
 
@@ -3503,7 +3528,8 @@ local antiAutoRejoinLoop = task.spawn(function()
 		if not App.alive or not App.antiAutoRejoinEnabled then
 			continue
 		end
-		queueEnvixHubReexecute()
+		local currentCFrame = getPlayerCFrame()
+		queueEnvixHubReexecute(currentCFrame and currentCFrame.Position or nil)
 		pcall(function()
 			TeleportService:Teleport(game.PlaceId, localPlayer)
 		end)

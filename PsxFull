@@ -631,6 +631,14 @@ local function setEggHiderEnabled(enabled: boolean)
 					end
 
 					table.insert(hatchHiderSignalConnections, openEggSignal:Connect(function(eggId: any, petResults: any)
+						local normalizedEggId = normalizeText(tostring(eggId or ""))
+						if normalizedEggId == "gold snowman egg" or normalizedEggId == "golden snowman egg" then
+							for _, record in ipairs(originalOpenEggHandlers) do
+								if type(record.callback) == "function" then
+									pcall(record.callback, eggId, petResults)
+								end
+							end
+						end
 						addHatchedPets(petResults, eggId)
 					end))
 				end
@@ -1694,12 +1702,39 @@ local function getDirectoryEggOptions(zoneName: string): { string }
 	local options: { string } = {}
 	if zoneFolder then
 		for _, egg in ipairs(zoneFolder:GetChildren()) do
-			if egg:IsA("Folder") or egg:IsA("ModuleScript") then
-				table.insert(options, egg.Name)
+			local normalizedName = normalizeText(egg.Name)
+			local isStandaloneSnowman = normalizedName == "gold snowman egg"
+				or normalizedName == "golden snowman egg"
+			local isGoldenVariant = string.sub(normalizedName, 1, 7) == "golden "
+			if (egg:IsA("Folder") or egg:IsA("ModuleScript"))
+				and (not isGoldenVariant or isStandaloneSnowman) then
+				table.insert(options, if normalizedName == "golden snowman egg" then "Gold Snowman Egg" else egg.Name)
 			end
 		end
 	end
-	table.sort(options)
+	local lib = getLibrary()
+	local eggDirectory = lib and lib.Directory and lib.Directory.Eggs
+	local function getCost(option: string): number
+		local lookupName = if option == "Gold Snowman Egg" then "Golden Snowman Egg" else option
+		if type(eggDirectory) == "table" then
+			for eggId, eggData in pairs(eggDirectory) do
+				if type(eggData) == "table"
+					and (tostring(eggId) == lookupName or tostring(eggData.displayName or "") == lookupName)
+				then
+					return tonumber(eggData.cost) or math.huge
+				end
+			end
+		end
+		return math.huge
+	end
+	table.sort(options, function(a, b)
+		local costA = getCost(a)
+		local costB = getCost(b)
+		if costA ~= costB then
+			return costA < costB
+		end
+		return a < b
+	end)
 	return options
 end
 
@@ -1715,33 +1750,49 @@ local function resolveAutoHatchEggId(): string?
 		return nil
 	end
 
+	local selectedEggId: string? = nil
 	local baseEggId: string? = nil
+	local requestedEggName = if normalizeText(App.selectedEgg) == "gold snowman egg"
+		then "Golden Snowman Egg"
+		else App.selectedEgg
 	for eggId, eggData in pairs(eggDirectory) do
 		if type(eggData) == "table"
-			and eggData.isGolden ~= true
-			and (tostring(eggId) == App.selectedEgg or eggData.displayName == App.selectedEgg)
+			and (tostring(eggId) == requestedEggName or eggData.displayName == requestedEggName)
 		then
-			baseEggId = tostring(eggId)
+			selectedEggId = tostring(eggId)
+			local loweredId = string.lower(selectedEggId)
+			if string.sub(loweredId, 1, 7) == "golden " then
+				baseEggId = string.sub(selectedEggId, 8)
+			elseif eggData.isGolden ~= true then
+				baseEggId = selectedEggId
+			end
 			break
 		end
 	end
-	if not baseEggId then
+	if not selectedEggId then
 		return nil
+	end
+	local normalizedSelectedEgg = normalizeText(App.selectedEgg)
+	if normalizedSelectedEgg == "gold snowman egg" then
+		return selectedEggId
 	end
 
 	if App.enableGoldenEggs then
 		for eggId, eggData in pairs(eggDirectory) do
 			if type(eggData) == "table"
-				and eggData.isGolden == true
+				and (eggData.isGolden == true or string.sub(string.lower(tostring(eggId)), 1, 7) == "golden ")
 				and eggData.hatchable == true
-				and eggData.eggRequired == baseEggId
+				and (eggData.eggRequired == baseEggId or tostring(eggId) == "Golden " .. tostring(baseEggId))
 			then
 				return tostring(eggId)
 			end
 		end
 	end
 
-	return baseEggId
+	if not App.enableGoldenEggs and baseEggId then
+		return baseEggId
+	end
+	return selectedEggId
 end
 
 local function resolveZoneEggId(zoneName: string): string?
@@ -1772,7 +1823,10 @@ local function resolveZoneEggId(zoneName: string): string?
 				table.insert(candidates, {
 					id = idStr,
 					cost = tonumber(eggData.cost) or 0,
-					isGolden = eggData.isGolden == true,
+				isGolden = (eggData.isGolden == true
+					or string.sub(display, 1, 7) == "golden ")
+					and display ~= "gold snowman egg"
+					and display ~= "golden snowman egg",
 				})
 			end
 		end
@@ -1862,7 +1916,7 @@ local function getFastHatchArgs(eggId: string): (string, boolean, boolean)
 	elseif App.fastHatchMode == "8x" then
 		return eggId, false, true
 	end
-	return eggId, App.enableGoldenEggs == true, false
+	return eggId, false, false
 end
 
 local function requestHatch(eggId: string): boolean
@@ -1877,7 +1931,9 @@ local function requestHatch(eggId: string): boolean
 	local ok, bought, response
 
 	if isAlternateVersion or isTargetFastHatchGame() then
-		local hatchRemote = getBuyEggRemote()
+		local hatchRemote = if isTargetFastHatchGame()
+			then (ReplicatedStorage:FindFirstChild("Network") and ReplicatedStorage.Network:FindFirstChild("Buy Egg"))
+			else getBuyEggRemote()
 		if not hatchRemote then
 			if os.clock() - lastHatchWarningAt >= 3 then
 				lastHatchWarningAt = os.clock()
@@ -2226,10 +2282,10 @@ if not window then
 end
 local farmTab = createTabSafe(window, "Farm")
 local playerTab = createTabSafe(window, "Player")
-local diamondTab = createTabSafe(window, "Diamond")
+local diamondTab: any = nil
+local statsTab = createTabSafe(window, "Stats")
 local petsTab = createTabSafe(window, "Pets")
 local miscTab = createTabSafe(window, "Misc")
-local statsTab = createTabSafe(window, "Stats")
 
 local statsControls: { [string]: any } = {}
 if statsTab then
@@ -2312,12 +2368,39 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 		end)
 		pcall(function()
 			petsTab:CreateToggle({
+				Name = "Golden Eggs",
+				Flag = "Pets_EnableGoldenEggs",
+				CurrentValue = false,
+				Callback = function(value: boolean)
+					if App.alive then
+						App.enableGoldenEggs = value == true
+					end
+				end,
+			})
+		end)
+		pcall(function()
+			petsTab:CreateToggle({
 				Name = "Auto Hatch",
 				Flag = "Pets_AutoHatch",
 				CurrentValue = false,
 				Callback = function(value: boolean)
 					if App.alive then
 						App.autoHatchEnabled = value == true
+					end
+				end,
+			})
+		end)
+		pcall(function()
+			petsTab:CreateDropdown({
+				Name = "Hatch Amount",
+				Flag = "Pets_FastHatchMode",
+				Options = { "Single", "Triple", "Octuple" },
+				CurrentOption = { if App.fastHatchMode == "3x" then "Triple" elseif App.fastHatchMode == "8x" then "Octuple" else "Single" },
+				MultipleOptions = false,
+				Callback = function(value: any)
+					if App.alive then
+						local chosen = if typeof(value) == "table" then tostring(value[1] or "Single") else tostring(value or "Single")
+						App.fastHatchMode = if chosen == "Triple" then "3x" elseif chosen == "Octuple" then "8x" else "1x"
 					end
 				end,
 			})
@@ -3391,14 +3474,20 @@ local autoHatchLoop = task.spawn(function()
 
 		if isTargetFastHatchGame() then
 			local targetEggId: string? = nil
-			if App.proximityHatchEnabled then
-				targetEggId = getClosestNearbyEggId(App.enableGoldenEggs)
-			end
-			if not targetEggId and App.autoHatchEnabled then
-				targetEggId = resolveAutoHatchEggId() or resolveZoneEggId(App.fastHatchZone)
+			if App.autoHatchEnabled then
+				targetEggId = App.selectedEgg
+				if normalizeText(targetEggId) == "gold snowman egg" then
+					targetEggId = "Golden Snowman Egg"
+				end
+				if targetEggId == "" then
+					targetEggId = resolveZoneEggId(App.fastHatchZone)
+				end
 			end
 			if targetEggId then
-				requestHatch(targetEggId)
+				local eggToHatch = targetEggId
+				task.spawn(function()
+					requestHatch(eggToHatch)
+				end)
 			end
 			task.wait(math.max(0.01, tonumber(App.fastHatchDelay) or 0.12))
 			continue

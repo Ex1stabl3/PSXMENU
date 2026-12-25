@@ -106,6 +106,7 @@ local COIN_PRIORITY_RANK: { [string]: number } = {
 	["Coins"] = 8,
 	["Cubes"] = 9,
 	["Fruits"] = 10,
+	["World Rainbow Lucky Block"] = 10,
 	["Candy Canes"] = 11,
 	["World Pink Lucky Block"] = 12,
 	["World Blue Lucky Block"] = 13,
@@ -125,6 +126,7 @@ local COIN_CLASSIFY_RULES: { { keyword: string, category: string } } = {
 	{ keyword = "crate", category = "Crate" },
 	{ keyword = "present", category = "Present" },
 	{ keyword = "candy cane", category = "Candy Canes" },
+	{ keyword = "world rainbow lucky block", category = "World Rainbow Lucky Block" },
 	{ keyword = "world pink lucky block", category = "World Pink Lucky Block" },
 	{ keyword = "world blue lucky block", category = "World Blue Lucky Block" },
 	{ keyword = "world yellow lucky block", category = "World Yellow Lucky Block" },
@@ -3452,6 +3454,22 @@ local speedKeepAliveLoop = task.spawn(function()
 	end
 end)
 
+local antiAfkFarmJumpLoop = task.spawn(function()
+	while App.alive do
+		task.wait(2)
+		if not App.alive or not App.antiAfkEnabled or not App.autofarmEnabled then
+			continue
+		end
+		local humanoid = getHumanoid()
+		if humanoid then
+			pcall(function()
+				humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+			end)
+			humanoid.Jump = true
+		end
+	end
+end)
+
 local autoTripleCoinsLoop = task.spawn(function()
 	runAutoBoostLoop("Triple Coins", function()
 		return App.autoTripleCoinsEnabled
@@ -3678,6 +3696,7 @@ App.onCleanup(function()
 	pcall(task.cancel, coinLoop)
 	pcall(task.cancel, zoneScanLoop)
 	pcall(task.cancel, speedKeepAliveLoop)
+	pcall(task.cancel, antiAfkFarmJumpLoop)
 	pcall(task.cancel, autoTripleCoinsLoop)
 	pcall(task.cancel, autoTripleDamageLoop)
 	pcall(task.cancel, autoClaimPlaytimeLoop)

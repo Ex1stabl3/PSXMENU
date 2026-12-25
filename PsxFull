@@ -1,0 +1,3458 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser = game:GetService("VirtualUser")
+local localPlayer = Players.LocalPlayer
+
+local Rayfield
+local function showStartupError(message)
+    warn("[PSXMODDED] " .. tostring(message))
+    local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then return end
+    local oldNotice = playerGui:FindFirstChild("PSXMODDED_StartupError")
+    if oldNotice then oldNotice:Destroy() end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "PSXMODDED_StartupError"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 100000
+    gui.Parent = playerGui
+    local frame = Instance.new("TextLabel")
+    frame.AnchorPoint = Vector2.new(0.5, 0)
+    frame.Position = UDim2.new(0.5, 0, 0, 24)
+    frame.Size = UDim2.new(0.8, 0, 0, 52)
+    frame.BackgroundColor3 = Color3.fromRGB(55, 24, 30)
+    frame.BackgroundTransparency = 0.08
+    frame.BorderSizePixel = 0
+    frame.TextColor3 = Color3.fromRGB(255, 235, 238)
+    frame.Font = Enum.Font.GothamMedium
+    frame.TextSize = 13
+    frame.TextWrapped = true
+    frame.Text = "PSXMODDED startup failed: " .. tostring(message)
+    frame.Parent = gui
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+    task.delay(12, function()
+        if gui.Parent then gui:Destroy() end
+    end)
+end
+
+local rayfieldOk, rayfieldResult = pcall(function()
+    if type(loadstring) ~= "function" then
+        error("executor loadstring is unavailable")
+    end
+    local source = game:HttpGet("https://sirius.menu/gen2")
+    local loader, compileError = loadstring(source)
+    if type(loader) ~= "function" then
+        error("Rayfield compile failed: " .. tostring(compileError))
+    end
+    return loader()
+end)
+if not rayfieldOk then
+    showStartupError(rayfieldResult)
+    return
+end
+if type(rayfieldResult) ~= "table" then
+    showStartupError("Rayfield returned " .. type(rayfieldResult) .. " instead of a library table")
+    return
+end
+Rayfield = rayfieldResult
+
+-- Timing & configuration constants
+local MIN_COIN_HEALTH = 0
+local COIN_INTERVAL = 0.2
+local PICKUP_INTERVAL = 0.2
+local ZONE_SCAN_INTERVAL = 1.5
+local SELECT_COOLDOWN = 0.01
+local JOIN_COOLDOWN = 0.2
+local PET_POSITION_INTERVAL = 0.15
+local ZONE_BOUNDS_MARGIN = 18
+local COIN_SCAN_HALF_EXTENT = 250
+local PROXIMITY_HATCH_RADIUS = 10
+
+local DEFAULT_WALK_SPEED = 16
+
+local EXCLUDED_ZONE_KEYWORDS: { string } = {
+	"shop",
+	"portal",
+}
+
+local COIN_TYPE_NAMES: { string } = {
+	"Any",
+	"Chest",
+	"Vault",
+	"Safe",
+	"Small Chest",
+	"Crate",
+	"Cubes",
+	"Present",
+	"Diamond",
+	"Coins",
+	"Fruits",
+	"Candy Canes",
+}
+
+-- Lower number = higher priority
+local COIN_PRIORITY_RANK: { [string]: number } = {
+	["Chest"] = 1,
+	["Vault"] = 2,
+	["Safe"] = 3,
+	["Small Chest"] = 4,
+	["Crate"] = 5,
+	["Present"] = 6,
+	["Diamond"] = 7,
+	["Coins"] = 8,
+	["Cubes"] = 9,
+	["Fruits"] = 10,
+	["Candy Canes"] = 11,
+}
+
+local FARMING_MODES: { string } = {
+	"Bulk",
+	"Single",
+}
+
+local COIN_CLASSIFY_RULES: { { keyword: string, category: string } } = {
+	{ keyword = "small chest", category = "Small Chest" },
+	{ keyword = "chest", category = "Chest" },
+	{ keyword = "vault", category = "Vault" },
+	{ keyword = "safe", category = "Safe" },
+	{ keyword = "crate", category = "Crate" },
+	{ keyword = "present", category = "Present" },
+	{ keyword = "candy cane", category = "Candy Canes" },
+	{ keyword = "rainbow fruit", category = "Fruits" },
+	{ keyword = "apple", category = "Fruits" },
+	{ keyword = "banana", category = "Fruits" },
+	{ keyword = "orange", category = "Fruits" },
+	{ keyword = "strawberry", category = "Fruits" },
+	{ keyword = "grape", category = "Fruits" },
+	{ keyword = "watermelon", category = "Fruits" },
+	{ keyword = "pineapple", category = "Fruits" },
+	{ keyword = "coconut", category = "Fruits" },
+	{ keyword = "mango", category = "Fruits" },
+	{ keyword = "cherry", category = "Fruits" },
+	{ keyword = "fruit", category = "Fruits" },
+	{ keyword = "blue glitched small tech cube", category = "Cubes" },
+	{ keyword = "blue glitched tech cube", category = "Cubes" },
+	{ keyword = "alien forest small tech cube", category = "Cubes" },
+	{ keyword = "alien forest tech cube", category = "Cubes" },
+	{ keyword = "small tech cube", category = "Cubes" },
+	{ keyword = "tech cube", category = "Cubes" },
+	{ keyword = "diamond", category = "Diamond" },
+	{ keyword = "coin", category = "Coins" },
+}
+
+local PET_CONTAINER_NAMES: { [string]: boolean } = {
+	["Pets"] = true,
+}
+
+local FAST_HATCH_GAME_ID = 7234649303
+local FAST_HATCH_ZONES: { string } = {
+	"Christmas",
+	"Spawn Eggs",
+	"Fantasy Eggs",
+	"Other",
+}
+
+local function isTargetFastHatchGame(): boolean
+	return game.GameId == FAST_HATCH_GAME_ID
+end
+
+local App = {
+	alive = true,
+	lowVfxEnabled = false,
+	potatoModeEnabled = false,
+	autofarmEnabled = false,
+	petInfiniteSpeedEnabled = false,
+	autoClaimPlaytimeEnabled = false,
+	autoHatchEnabled = false,
+	proximityHatchEnabled = false,
+	eggHiderEnabled = false,
+	hatchCooldown = 0.25,
+	fastHatchDelay = 0.12,
+	fastHatchMode = "1x",
+	fastHatchZone = "Christmas",
+	fastHatchCount = 0,
+	instantPickupEnabled = false,
+	autoCollectOrbsEnabled = false,
+	autoCollectLootbagsEnabled = false,
+	moveSpeedEnabled = false,
+	antiAfkEnabled = false,
+	diamondFarmEnabled = false,
+	autoClaimRewardsEnabled = false,
+	autoTripleCoinsEnabled = false,
+	autoTripleDamageEnabled = false,
+	targetWalkSpeed = 32,
+	selectedZone = "All",
+	selectedEgg = "",
+	selectedEnchant = "",
+	enableGoldenEggs = false,
+	farmingMode = "Bulk",
+	targetTypes = {} :: { [string]: boolean },
+	cleanups = {} :: { () -> () },
+}
+
+local VFX_FEATURES_DISABLED_GAME_ID = 82855247788737
+local vfxFeaturesDisabledForThisGame = game.GameId == VFX_FEATURES_DISABLED_GAME_ID
+	or game.PlaceId == VFX_FEATURES_DISABLED_GAME_ID
+
+local lowVfxDescendantAdded: RBXScriptConnection? = nil
+
+local function isLowVfxDebrisTarget(instance: Instance): boolean
+	local name = string.lower(instance.Name)
+	return string.find(name, "rewardbillboard", 1, true) ~= nil
+		or string.find(name, "selectioncircle", 1, true) ~= nil
+		or string.find(name, "particle", 1, true) ~= nil
+end
+
+local function applyLowVfxToInstance(instance: Instance)
+	if not App.lowVfxEnabled then
+		return
+	end
+	local debris = Workspace:FindFirstChild("__DEBRIS")
+	if not debris or instance == debris or not instance:IsDescendantOf(debris) or not isLowVfxDebrisTarget(instance) then
+		return
+	end
+	pcall(function() instance:Destroy() end)
+end
+
+local function setLowVfxEnabled(enabled: boolean)
+	if vfxFeaturesDisabledForThisGame then
+		App.lowVfxEnabled = false
+		return
+	end
+	App.lowVfxEnabled = enabled == true
+	if App.lowVfxEnabled then
+		for _, instance in ipairs(Workspace:GetDescendants()) do
+			applyLowVfxToInstance(instance)
+		end
+		if not lowVfxDescendantAdded then
+			lowVfxDescendantAdded = Workspace.DescendantAdded:Connect(applyLowVfxToInstance)
+		end
+	else
+		if lowVfxDescendantAdded then
+			lowVfxDescendantAdded:Disconnect()
+			lowVfxDescendantAdded = nil
+		end
+	end
+end
+
+local potatoDebrisAdded: RBXScriptConnection? = nil
+
+local function deletePotatoDebrisFolder()
+	local debris = Workspace:FindFirstChild("__DEBRIS")
+	if debris then
+		pcall(function() debris:Destroy() end)
+	end
+end
+
+local function setPotatoModeEnabled(enabled: boolean)
+	if vfxFeaturesDisabledForThisGame then
+		App.potatoModeEnabled = false
+		return
+	end
+	App.potatoModeEnabled = enabled == true
+	if App.potatoModeEnabled then
+		pcall(function()
+			(RunService :: any):Set3dRenderingEnabled(true)
+		end)
+		deletePotatoDebrisFolder()
+		if not potatoDebrisAdded then
+			potatoDebrisAdded = Workspace.ChildAdded:Connect(function(child: Instance)
+				if App.potatoModeEnabled and child.Name == "__DEBRIS" then
+					pcall(function() child:Destroy() end)
+				end
+			end)
+		end
+	else
+		if potatoDebrisAdded then
+			potatoDebrisAdded:Disconnect()
+			potatoDebrisAdded = nil
+		end
+		if not Workspace:FindFirstChild("__DEBRIS") then
+			local debris = Instance.new("Folder")
+			debris.Name = "__DEBRIS"
+			debris.Parent = Workspace
+		end
+		pcall(function()
+			(RunService :: any):Set3dRenderingEnabled(true)
+		end)
+	end
+end
+
+function App.onCleanup(fn: () -> ())
+	if not App.alive then
+		pcall(fn)
+		return
+	end
+	table.insert(App.cleanups, fn)
+end
+
+local partCache: { [Instance]: BasePart? } = setmetatable({}, { __mode = "k" }) :: any
+local selectedCooldowns: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+local joinCooldowns: { [string]: number } = {}
+local joinPending: { [string]: boolean } = {}
+local joinQueue: { { coinId: any, key: string, petIds: { string } } } = {}
+local joinQueueRunning = false
+local latestTargetCoin: Instance? = nil
+local diamondTargetCoin: Instance? = nil
+local queuedCoins: { Instance } = {}
+local singlePetTargets: { [string]: Instance } = {}
+local singlePetInstanceTargets: { [Instance]: Instance } = setmetatable({}, { __mode = "k" }) :: any
+local cachedLibrary: any = nil
+local cachedBuyEggRemote: RemoteFunction? = nil
+local antiAfkConnection: RBXScriptConnection? = nil
+local lastHatchWarningAt = 0
+local lastPetPositionAt = 0
+
+local validCoinTypeSet: { [string]: boolean } = {}
+for _, name in ipairs(COIN_TYPE_NAMES) do
+	validCoinTypeSet[name] = true
+end
+
+local function normalizeText(text: string): string
+	local lowered = string.lower(text)
+	return (string.gsub(lowered, "^%s*(.-)%s*$", "%1"))
+end
+
+local function isExcludedZoneName(zoneName: string): boolean
+	local normalized = normalizeText(zoneName)
+	if normalized == "" then
+		return true
+	end
+	if string.find(normalized, "hacker portal", 1, true) ~= nil then
+		return false
+	end
+	for _, keyword in ipairs(EXCLUDED_ZONE_KEYWORDS) do
+		if string.find(normalized, keyword, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
+local function getLibrary(): any
+	if cachedLibrary then
+		return cachedLibrary
+	end
+	local framework = ReplicatedStorage:FindFirstChild("Framework")
+	if not framework then
+		return nil
+	end
+	local libModule = framework:FindFirstChild("Library")
+	if not libModule or not libModule:IsA("ModuleScript") then
+		return nil
+	end
+	local ok, lib = pcall(require, libModule)
+	if ok and type(lib) == "table" then
+		cachedLibrary = lib
+		return cachedLibrary
+	end
+	return nil
+end
+
+local function getBuyEggRemote(): RemoteFunction?
+	if cachedBuyEggRemote and cachedBuyEggRemote.Parent then
+		return cachedBuyEggRemote
+	end
+
+	local lib = getLibrary()
+	local network = lib and lib.Network
+	local invoke = network and network.Invoke
+	if type(invoke) ~= "function" or type(debug) ~= "table" or type(debug.getupvalues) ~= "function" then
+		return nil
+	end
+
+	local ok, upvalues = pcall(debug.getupvalues, invoke)
+	if not ok or type(upvalues) ~= "table" then
+		return nil
+	end
+	for _, resolver in pairs(upvalues) do
+		if type(resolver) == "function" then
+			local resolved, candidate = pcall(resolver, "Buy Egg")
+			if resolved and typeof(candidate) == "Instance" and candidate:IsA("RemoteFunction") then
+				cachedBuyEggRemote = candidate :: RemoteFunction
+				return cachedBuyEggRemote
+			end
+		end
+	end
+	return nil
+end
+
+local hatchToastGui: ScreenGui? = nil
+local hatchToastFrame: Frame? = nil
+local hatchToastLabel: TextLabel? = nil
+local hatchToastGeneration = 0
+local hatchPetCounts: { [string]: number } = {}
+local recentHatchPetNames: { string } = {}
+local hatchHiderSignalConnections: { RBXScriptConnection } = {}
+local hatchHiderSignals: { RBXScriptSignal } = {}
+local originalOpenEggHandlers: { any } = {}
+local lastHatchResultSignature = ""
+local lastHatchResultAt = 0
+
+local function ensureHatchToast()
+	if hatchToastGui and hatchToastGui.Parent then
+		return
+	end
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PSXMODDED_HatchToast"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 10000
+
+	local frame = Instance.new("Frame")
+	frame.Name = "Toast"
+	frame.AnchorPoint = Vector2.new(0.5, 1)
+	frame.Position = UDim2.new(0.5, 0, 1, -28)
+	frame.Size = UDim2.fromOffset(440, 60)
+	frame.BackgroundColor3 = Color3.fromRGB(28, 22, 30)
+	frame.BackgroundTransparency = 0.08
+	frame.BorderSizePixel = 0
+	frame.Visible = false
+	frame.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 14)
+	corner.Parent = frame
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(206, 79, 133)
+	stroke.Thickness = 1.25
+	stroke.Transparency = 0.12
+	stroke.Parent = frame
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Message"
+	label.BackgroundTransparency = 1
+	label.Position = UDim2.fromOffset(16, 8)
+	label.Size = UDim2.new(1, -32, 1, -16)
+	label.Font = Enum.Font.GothamMedium
+	label.TextColor3 = Color3.fromRGB(255, 246, 250)
+	label.TextSize = 16
+	label.TextWrapped = true
+	label.TextXAlignment = Enum.TextXAlignment.Center
+	label.TextYAlignment = Enum.TextYAlignment.Center
+	label.Parent = frame
+
+	gui.Parent = playerGui
+	hatchToastGui = gui
+	hatchToastFrame = frame
+	hatchToastLabel = label
+end
+
+local function showHatchToast()
+	ensureHatchToast()
+	if not hatchToastFrame or not hatchToastLabel then
+		return
+	end
+
+	local lines = {}
+	for i = 1, math.min(3, #recentHatchPetNames) do
+		local petName = recentHatchPetNames[i]
+		table.insert(lines, "You Hatched " .. petName .. " " .. tostring(hatchPetCounts[petName] or 0) .. "x")
+	end
+	if #lines == 0 then
+		return
+	end
+
+	hatchToastLabel.Text = table.concat(lines, "\n")
+	hatchToastFrame.Size = UDim2.fromOffset(440, 20 + (#lines * 26))
+	hatchToastFrame.Visible = true
+	hatchToastGeneration += 1
+	local generation = hatchToastGeneration
+	task.delay(2.5, function()
+		if generation == hatchToastGeneration and hatchToastFrame then
+			hatchToastFrame.Visible = false
+		end
+	end)
+end
+
+local function addHatchedPets(petResults: any, eggId: any)
+	local lib = getLibrary()
+	local petDirectory = lib and lib.Directory and lib.Directory.Pets
+	if type(petResults) ~= "table" or type(petDirectory) ~= "table" then
+		return
+	end
+
+	local signatureParts = { tostring(eggId or "") }
+	for _, result in ipairs(petResults) do
+		if type(result) == "table" then
+			table.insert(signatureParts, table.concat({
+				tostring(result.id or ""),
+				result.g and "g" or "",
+				result.r and "r" or "",
+				result.dm and "d" or "",
+				result.sh and "s" or "",
+			}, ":"))
+		end
+	end
+	local signature = table.concat(signatureParts, "|")
+	local now = os.clock()
+	if signature == lastHatchResultSignature and now - lastHatchResultAt < 0.02 then
+		return
+	end
+	lastHatchResultSignature = signature
+	lastHatchResultAt = now
+
+	local changed = false
+	for _, result in ipairs(petResults) do
+		if type(result) == "table" and typeof(result.id) == "string" then
+			local petData = petDirectory[result.id]
+			local petName = if type(petData) == "table" then tostring(petData.name or result.id) else result.id
+			if result.dm then
+				petName = "Dark Matter " .. petName
+			elseif result.r then
+				petName = "Rainbow " .. petName
+			elseif result.g then
+				petName = "Golden " .. petName
+			end
+			if result.sh then
+				petName = "Shiny " .. petName
+			end
+
+			hatchPetCounts[petName] = (hatchPetCounts[petName] or 0) + 1
+			for i = #recentHatchPetNames, 1, -1 do
+				if recentHatchPetNames[i] == petName then
+					table.remove(recentHatchPetNames, i)
+				end
+			end
+			table.insert(recentHatchPetNames, 1, petName)
+			changed = true
+		end
+	end
+	if changed then
+		showHatchToast()
+	end
+end
+
+local function setEggHiderEnabled(enabled: boolean)
+	App.eggHiderEnabled = enabled == true
+	if App.eggHiderEnabled then
+		if #hatchHiderSignalConnections > 0 then
+			return
+		end
+		local lib = getLibrary()
+		local signalApi = lib and lib.Signal
+		local networkApi = lib and lib.Network
+		local signalProviders = { signalApi, networkApi }
+		local seenSignals: { [RBXScriptSignal]: boolean } = {}
+
+		for _, provider in ipairs(signalProviders) do
+			if provider and type(provider.Fired) == "function" then
+				local ok, openEggSignal = pcall(provider.Fired, "Open Egg")
+				if ok and typeof(openEggSignal) == "RBXScriptSignal" and not seenSignals[openEggSignal] then
+					seenSignals[openEggSignal] = true
+					table.insert(hatchHiderSignals, openEggSignal)
+
+					if type(getconnections) == "function" then
+						local connectionsOk, connections = pcall(getconnections, openEggSignal)
+						if connectionsOk and type(connections) == "table" then
+							for _, connection in ipairs(connections) do
+								local callback = connection.Function
+								if type(callback) == "function" then
+									local source = ""
+									pcall(function()
+										source = string.lower(debug.info(callback, "s"))
+									end)
+									if string.find(source, "open eggs", 1, true) then
+										local record: any = {
+											signal = openEggSignal,
+											connection = connection,
+											callback = callback,
+										}
+										if type(connection.Disable) == "function" then
+											local disabled = pcall(connection.Disable, connection)
+											record.disabled = disabled
+										elseif type(connection.Disconnect) == "function" then
+											local disconnected = pcall(connection.Disconnect, connection)
+											record.disconnected = disconnected
+										end
+										table.insert(originalOpenEggHandlers, record)
+									end
+								end
+							end
+						end
+					end
+
+					table.insert(hatchHiderSignalConnections, openEggSignal:Connect(function(eggId: any, petResults: any)
+						addHatchedPets(petResults, eggId)
+					end))
+				end
+			end
+		end
+
+		if #hatchHiderSignalConnections == 0 then
+			warn("Egg hider could not connect to hatch result signals")
+			App.eggHiderEnabled = false
+		end
+		return
+	end
+
+	for _, connection in ipairs(hatchHiderSignalConnections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(hatchHiderSignalConnections)
+	for _, record in ipairs(originalOpenEggHandlers) do
+		if record.disabled and type(record.connection.Enable) == "function" then
+			pcall(record.connection.Enable, record.connection)
+		elseif record.disconnected and type(record.callback) == "function" then
+			pcall(function()
+				(record.signal :: RBXScriptSignal):Connect(record.callback)
+			end)
+		end
+	end
+	table.clear(originalOpenEggHandlers)
+	table.clear(hatchHiderSignals)
+end
+
+App.onCleanup(function()
+	setEggHiderEnabled(false)
+	if hatchToastGui then
+		pcall(function()
+			(hatchToastGui :: ScreenGui):Destroy()
+		end)
+		hatchToastGui = nil
+		hatchToastFrame = nil
+		hatchToastLabel = nil
+	end
+	table.clear(hatchPetCounts)
+	table.clear(recentHatchPetNames)
+end)
+
+local function isLibraryReady(): boolean
+	local lib = getLibrary()
+	if not lib then
+		return false
+	end
+	local ok, loaded = pcall(function()
+		return lib.Loaded
+	end)
+	return ok and loaded == true
+end
+
+local ALTERNATE_THINGS_PLACE_ID = 126524116873008
+
+local function isAlternateThingsVersion(): boolean
+	return game.GameId == ALTERNATE_THINGS_PLACE_ID or game.PlaceId == ALTERNATE_THINGS_PLACE_ID
+end
+
+local function getItemsFolder(): Instance?
+	return Workspace:FindFirstChild("__THINGS") or Workspace:FindFirstChild("__ITEMS")
+end
+
+local function getMapFolder(): Instance?
+	return Workspace:FindFirstChild("__MAP")
+end
+
+local function getMapTeleportsFolder(): Instance?
+	local mapFolder = getMapFolder()
+	if not mapFolder then
+		return nil
+	end
+	return mapFolder:FindFirstChild("Teleports")
+end
+
+local function getMapAreasFolder(): Instance?
+	local mapFolder = getMapFolder()
+	if not mapFolder then
+		return nil
+	end
+	return mapFolder:FindFirstChild("Areas")
+end
+
+local function getHumanoid(): Humanoid?
+	local character = localPlayer.Character
+	if not character then
+		return nil
+	end
+	return character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getPlayerCFrame(): CFrame?
+	local character = localPlayer.Character
+	if not character then
+		return nil
+	end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if root and root:IsA("BasePart") then
+		return root.CFrame
+	end
+	return nil
+end
+
+local function resolveTargetPart(container: Instance): BasePart?
+	if container:IsA("BasePart") then
+		return container :: BasePart
+	end
+
+	local cached = partCache[container]
+	if cached and cached.Parent ~= nil then
+		return cached
+	end
+
+	local fallback: Instance? = container:FindFirstChildWhichIsA("BasePart", true)
+	if fallback and fallback:IsA("BasePart") then
+		local part = fallback :: BasePart
+		partCache[container] = part
+		return part
+	end
+
+	partCache[container] = nil
+	return nil
+end
+
+local function getInstancePosition(inst: Instance): Vector3?
+	if inst:IsA("BasePart") then
+		return (inst :: BasePart).Position
+	end
+
+	if inst:IsA("Model") then
+		local primary = (inst :: Model).PrimaryPart
+		if primary then
+			return primary.Position
+		end
+		local okPivot, pivot = pcall(function()
+			return (inst :: Model):GetPivot()
+		end)
+		if okPivot and typeof(pivot) == "CFrame" then
+			return pivot.Position
+		end
+	end
+
+	local part = resolveTargetPart(inst)
+	if part then
+		return part.Position
+	end
+
+	return nil
+end
+
+local function moveContainer(item: Instance, targetCFrame: CFrame)
+	if not item.Parent then
+		return
+	end
+
+	if item:IsA("BasePart") then
+		pcall(function()
+			(item :: BasePart).CFrame = targetCFrame
+		end)
+		return
+	end
+
+	if item:IsA("Model") then
+		local model = item :: Model
+		local okPivot = pcall(function()
+			(model :: Model):PivotTo(targetCFrame)
+		end)
+		if okPivot then
+			return
+		end
+	end
+
+	local part = resolveTargetPart(item)
+	if part then
+		pcall(function()
+			part.CFrame = targetCFrame
+		end)
+	end
+end
+
+local function zeroPartVelocity(part: BasePart)
+	part.AssemblyLinearVelocity = Vector3.zero
+	part.AssemblyAngularVelocity = Vector3.zero
+end
+
+local function setPetPosition(pet: Instance, targetPos: Vector3)
+	if not pet.Parent then
+		return
+	end
+
+	if pet:IsA("BasePart") then
+		local part = pet :: BasePart
+		part.Position = targetPos
+		zeroPartVelocity(part)
+		return
+	end
+
+	if pet:IsA("Model") then
+		local model = pet :: Model
+		local primary = model.PrimaryPart or resolveTargetPart(model)
+		if primary then
+			local delta = targetPos - primary.Position
+			for _, desc in ipairs(model:GetDescendants()) do
+				if desc:IsA("BasePart") then
+					local bp = desc :: BasePart
+					bp.Position = bp.Position + delta
+					zeroPartVelocity(bp)
+				end
+			end
+			return
+		end
+
+		local okPivot, currentPivot = pcall(function()
+			return model:GetPivot()
+		end)
+		if okPivot and typeof(currentPivot) == "CFrame" then
+			local rotOnly = currentPivot - currentPivot.Position
+			pcall(function()
+				model:PivotTo(CFrame.new(targetPos) * rotOnly)
+			end)
+			return
+		end
+	end
+
+	local fallbackPart = resolveTargetPart(pet)
+	if fallbackPart then
+		fallbackPart.Position = targetPos
+		zeroPartVelocity(fallbackPart)
+	end
+end
+
+local orbStickRecords: { [Instance]: any } = {}
+local lootbagCollisionRecords: { [Instance]: { { part: BasePart, canCollide: boolean } } } = setmetatable({}, { __mode = "k" }) :: any
+local trackedOrbFolder: Instance? = nil
+local orbChildAddedConn: RBXScriptConnection? = nil
+local orbChildRemovedConn: RBXScriptConnection? = nil
+
+local function releaseOrbStick(item: Instance, restoreTransform: boolean)
+	local record = orbStickRecords[item]
+	if not record then return end
+	orbStickRecords[item] = nil
+	for _, weld in ipairs(record.welds) do
+		pcall(function() weld:Destroy() end)
+	end
+	for _, partRecord in ipairs(record.parts) do
+		local part = partRecord.part
+		if part and part.Parent then
+			pcall(function()
+				part.Anchored = partRecord.anchored
+				part.CanCollide = partRecord.canCollide
+				part.Massless = partRecord.massless
+			end)
+		end
+	end
+	if restoreTransform and item.Parent then
+		pcall(function()
+			if item:IsA("Model") and record.originalPivot then
+				(item :: Model):PivotTo(record.originalPivot)
+			elseif item:IsA("BasePart") and record.originalCFrame then
+				(item :: BasePart).CFrame = record.originalCFrame
+			end
+		end)
+	end
+end
+
+local function stopOrbStickTracking(restoreTransform: boolean)
+	if orbChildAddedConn then orbChildAddedConn:Disconnect(); orbChildAddedConn = nil end
+	if orbChildRemovedConn then orbChildRemovedConn:Disconnect(); orbChildRemovedConn = nil end
+	trackedOrbFolder = nil
+	local items = {}
+	for item in pairs(orbStickRecords) do
+		table.insert(items, item)
+	end
+	for _, item in ipairs(items) do
+		releaseOrbStick(item, restoreTransform)
+	end
+end
+
+local function stickOrbItemToPlayer(item: Instance)
+	if not App.alive or orbStickRecords[item] then return end
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not root or not root:IsA("BasePart") then return end
+	if not item:IsA("Model") and not item:IsA("BasePart") then return end
+
+	local parts: { BasePart } = {}
+	if item:IsA("BasePart") then
+		table.insert(parts, item :: BasePart)
+	else
+		for _, desc in ipairs(item:GetDescendants()) do
+			if desc:IsA("BasePart") then table.insert(parts, desc :: BasePart) end
+		end
+	end
+	if #parts == 0 then return end
+
+	local record: any = { parts = {}, welds = {} }
+	if item:IsA("Model") then
+		local ok, pivot = pcall(function() return (item :: Model):GetPivot() end)
+		if ok then record.originalPivot = pivot end
+	else
+		record.originalCFrame = (item :: BasePart).CFrame
+	end
+	for _, part in ipairs(parts) do
+		table.insert(record.parts, {
+			part = part,
+			anchored = part.Anchored,
+			canCollide = part.CanCollide,
+			massless = part.Massless,
+		})
+	end
+
+	local targetCFrame = root.CFrame * CFrame.new(0, 0, -1)
+	if item:IsA("Model") then
+		pcall(function() (item :: Model):PivotTo(targetCFrame) end)
+	else
+		pcall(function() (item :: BasePart).CFrame = targetCFrame end)
+	end
+
+	for _, part in ipairs(parts) do
+		local ok = pcall(function()
+			part.Anchored = false
+			part.CanCollide = false
+			part.Massless = true
+			local weld = Instance.new("WeldConstraint")
+			weld.Part0 = root :: BasePart
+			weld.Part1 = part
+			weld.Parent = part
+			table.insert(record.welds, weld)
+		end)
+		if not ok then
+			for _, weld in ipairs(record.welds) do pcall(function() weld:Destroy() end) end
+			return
+		end
+	end
+	orbStickRecords[item] = record
+end
+
+local function trackOrbFolder(folder: Instance)
+	if trackedOrbFolder ~= folder then
+		stopOrbStickTracking(true)
+		trackedOrbFolder = folder
+		orbChildAddedConn = folder.ChildAdded:Connect(stickOrbItemToPlayer)
+		orbChildRemovedConn = folder.ChildRemoved:Connect(function(item)
+			releaseOrbStick(item, false)
+		end)
+	end
+	for _, item in ipairs(folder:GetChildren()) do
+		stickOrbItemToPlayer(item)
+	end
+end
+
+local function disableLootbagCollision(item: Instance)
+	if lootbagCollisionRecords[item] then
+		return
+	end
+	local parts: { BasePart } = {}
+	if item:IsA("BasePart") then
+		table.insert(parts, item :: BasePart)
+	else
+		for _, descendant in ipairs(item:GetDescendants()) do
+			if descendant:IsA("BasePart") then
+				table.insert(parts, descendant :: BasePart)
+			end
+		end
+	end
+	local records: { { part: BasePart, canCollide: boolean } } = {}
+	for _, part in ipairs(parts) do
+		table.insert(records, { part = part, canCollide = part.CanCollide })
+		part.CanCollide = false
+	end
+	lootbagCollisionRecords[item] = records
+end
+
+local function restoreLootbagCollisions()
+	for _, records in pairs(lootbagCollisionRecords) do
+		for _, record in ipairs(records) do
+			if record.part.Parent then
+				pcall(function()
+					record.part.CanCollide = record.canCollide
+				end)
+			end
+		end
+	end
+	table.clear(lootbagCollisionRecords)
+end
+
+local function pullSubfolder(itemsFolder: Instance, folderName: string, targetCFrame: CFrame)
+	local folder = itemsFolder:FindFirstChild(folderName)
+	if not folder then
+		return
+	end
+
+	if folderName == "Orbs" then
+		trackOrbFolder(folder)
+		return
+	end
+
+	for _, item in ipairs(folder:GetChildren()) do
+		if not App.alive then
+			return
+		end
+		if item.Parent then
+			if folderName == "Lootbags" then
+				disableLootbagCollision(item)
+			end
+			moveContainer(item, targetCFrame)
+		end
+	end
+end
+
+local function classifyCoinType(coin: Instance): string?
+	local rawName = coin:GetAttribute("Name")
+	if typeof(rawName) ~= "string" or rawName == "" then
+		rawName = coin.Name
+	end
+	if rawName == "" then
+		return nil
+	end
+
+	local lowerName = normalizeText(rawName)
+	for _, rule in ipairs(COIN_CLASSIFY_RULES) do
+		if string.find(lowerName, rule.keyword, 1, true) ~= nil then
+			return rule.category
+		end
+	end
+
+	return nil
+end
+
+local function hasAnySelected(set: { [string]: boolean }): boolean
+	for _, active in pairs(set) do
+		if active then
+			return true
+		end
+	end
+	return false
+end
+
+local function getCoinArea(coin: Instance): string?
+	local area = coin:GetAttribute("Area")
+	if area == nil then
+		area = coin:GetAttribute("area")
+	end
+	if area == nil then
+		local areaVal = coin:FindFirstChild("Area") or coin:FindFirstChild("area")
+		if areaVal and areaVal:IsA("StringValue") then
+			area = areaVal.Value
+		end
+	end
+	if area == nil then
+		return nil
+	end
+	return if typeof(area) == "string" then area else tostring(area)
+end
+
+local function isPositionInsidePartBounds(part: BasePart, worldPos: Vector3): boolean
+	local localPos = part.CFrame:PointToObjectSpace(worldPos)
+	local half = (part.Size * 0.5) + Vector3.new(ZONE_BOUNDS_MARGIN, 64, ZONE_BOUNDS_MARGIN)
+	return math.abs(localPos.X) <= half.X
+		and math.abs(localPos.Y) <= half.Y
+		and math.abs(localPos.Z) <= half.Z
+end
+
+local function isPositionInsideAreaInstance(areaInst: Instance, worldPos: Vector3): boolean
+	if areaInst:IsA("BasePart") then
+		return isPositionInsidePartBounds(areaInst :: BasePart, worldPos)
+	end
+
+	if areaInst:IsA("Model") then
+		local okBounds, cf, size = pcall(function()
+			return (areaInst :: Model):GetBoundingBox()
+		end)
+		if okBounds and typeof(cf) == "CFrame" and typeof(size) == "Vector3" then
+			local localPos = cf:PointToObjectSpace(worldPos)
+			local half = (size * 0.5) + Vector3.new(ZONE_BOUNDS_MARGIN, 64, ZONE_BOUNDS_MARGIN)
+			return math.abs(localPos.X) <= half.X
+				and math.abs(localPos.Y) <= half.Y
+				and math.abs(localPos.Z) <= half.Z
+		end
+	end
+
+	for _, desc in ipairs(areaInst:GetDescendants()) do
+		if desc:IsA("BasePart") and isPositionInsidePartBounds(desc :: BasePart, worldPos) then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function doesCoinMatchSelectedZone(coin: Instance, selectedZone: string): boolean
+	if selectedZone == "All" or selectedZone == "" then
+		return true
+	end
+
+	local normSelected = normalizeText(selectedZone)
+	local coinArea = getCoinArea(coin)
+	if coinArea and coinArea ~= "" then
+		local normArea = normalizeText(coinArea)
+		if normArea == normSelected
+			or string.find(normArea, normSelected, 1, true) ~= nil
+			or string.find(normSelected, normArea, 1, true) ~= nil
+		then
+			return true
+		end
+	end
+
+	local normCoinName = normalizeText(coin.Name)
+	if string.find(normCoinName, normSelected, 1, true) == 1
+		or string.find(normCoinName, normSelected, 1, true) ~= nil
+	then
+		return true
+	end
+
+	local areasFolder = getMapAreasFolder()
+	if areasFolder then
+		local zoneInst = areasFolder:FindFirstChild(selectedZone)
+		if zoneInst then
+			local coinPos = getInstancePosition(coin)
+			if coinPos and isPositionInsideAreaInstance(zoneInst, coinPos) then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function getBoostStatus(boostName: string): (number?, number?)
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	if not save or type(save.Get) ~= "function" then
+		return nil, nil
+	end
+
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" then
+		return nil, nil
+	end
+
+	local activeBoosts = data.Boosts
+	local inventory = data.BoostsInventory
+	if type(activeBoosts) ~= "table" or type(inventory) ~= "table" then
+		return nil, nil
+	end
+
+	local remaining = tonumber(activeBoosts[boostName]) or 0
+	local ownedCount = tonumber(inventory[boostName]) or 0
+	return remaining, ownedCount
+end
+
+local function getReadyPlaytimeGiftIndices(): { number }
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	local freeGiftsGui = playerGui and playerGui:FindFirstChild("FreeGifts")
+	local frame = freeGiftsGui and freeGiftsGui:FindFirstChild("Frame")
+	local container = frame and frame:FindFirstChild("Container")
+	local giftsFolder = container and container:FindFirstChild("Gifts")
+	if not giftsFolder then
+		return {}
+	end
+
+	local readyIndices: { number } = {}
+	for _, gift in ipairs(giftsFolder:GetChildren()) do
+		local indexText = string.match(gift.Name, "^Gift(%d+)$")
+		local index = indexText and tonumber(indexText)
+		local timer = gift:FindFirstChild("Timer", true)
+		if index and timer and timer:IsA("TextLabel") then
+			local timerText = normalizeText(timer.Text)
+			local isReady = false
+			if timerText == "✅" or timerText == "✓" then
+				isReady = false
+			else
+				local hours, minutes, seconds = string.match(timerText, "^(%d+):(%d+):(%d+)$")
+				if hours and minutes and seconds then
+					isReady = (tonumber(hours) or 0) * 3600
+						+ (tonumber(minutes) or 0) * 60
+						+ (tonumber(seconds) or 0) <= 0
+				else
+					local totalMinutes, remainingSeconds = string.match(timerText, "^(%d+):(%d+)$")
+					if totalMinutes and remainingSeconds then
+						isReady = (tonumber(totalMinutes) or 0) * 60 + (tonumber(remainingSeconds) or 0) <= 0
+					else
+						isReady = string.find(timerText, "claim", 1, true) ~= nil
+							or string.find(timerText, "redeem", 1, true) ~= nil
+							or string.find(timerText, "ready", 1, true) ~= nil
+							or string.find(timerText, "available", 1, true) ~= nil
+					end
+				end
+			end
+			if isReady then
+				table.insert(readyIndices, index)
+			end
+		end
+	end
+
+	table.sort(readyIndices)
+	return readyIndices
+end
+
+local function runAutoBoostLoop(boostName: string, isEnabled: () -> boolean)
+	local lastActivationAttempt = -math.huge
+	while App.alive do
+		if not isEnabled() then
+			lastActivationAttempt = -math.huge
+			task.wait(0.25)
+			continue
+		end
+
+		local remaining, ownedCount = getBoostStatus(boostName)
+		if remaining == nil or ownedCount == nil then
+			task.wait(1)
+			continue
+		end
+
+		if remaining > 0 then
+			lastActivationAttempt = -math.huge
+			task.wait(0.25)
+			continue
+		end
+
+		if ownedCount > 0 and (os.clock() - lastActivationAttempt) >= 5 then
+			task.wait(1)
+			if App.alive and isEnabled() then
+				local checkRemaining, checkOwned = getBoostStatus(boostName)
+				if checkRemaining ~= nil and checkOwned ~= nil and checkRemaining <= 0 and checkOwned > 0 then
+					local lib = getLibrary()
+					local network = lib and lib.Network
+					if network and (type(network.Fire) == "function" or type(network.Invoke) == "function") then
+						lastActivationAttempt = os.clock()
+						task.spawn(function()
+							local ok, result
+							if type(network.Fire) == "function" then
+								ok, result = pcall(network.Fire, "Activate Boost", boostName)
+							else
+								ok, result = pcall(network.Invoke, "Activate Boost", boostName)
+							end
+							if not ok or result == false then
+								warn("Auto Boost failed:", boostName, result)
+							end
+						end)
+					end
+				end
+			end
+		end
+		task.wait(0.25)
+	end
+end
+
+local function hasAreaAccess(areaName: string): boolean
+	if not isLibraryReady() then
+		return true
+	end
+	local lib = getLibrary()
+	local worldCmds = lib and lib.WorldCmds
+	if worldCmds and type(worldCmds.HasArea) == "function" then
+		local ok, allowed = pcall(worldCmds.HasArea, areaName)
+		if ok then
+			return allowed == true
+		end
+	end
+	return true
+end
+
+local function canDoAction(): boolean
+	if not isLibraryReady() then
+		return false
+	end
+	local lib = getLibrary()
+	local worldCmds = lib and lib.WorldCmds
+	if worldCmds and type(worldCmds.CanDoAction) == "function" then
+		local ok, allowed = pcall(worldCmds.CanDoAction)
+		if ok then
+			return allowed == true
+		end
+	end
+	return true
+end
+
+local function getCoinHealth(coin: Instance): number?
+	local rawHp = coin:GetAttribute("health")
+	if rawHp == nil then
+		rawHp = coin:GetAttribute("Health")
+	end
+	if rawHp == nil then
+		return nil
+	end
+	return if typeof(rawHp) == "number" then rawHp else tonumber(rawHp)
+end
+
+local function isCoinStillValid(coin: Instance?): boolean
+	if not coin or not coin.Parent then
+		return false
+	end
+	local hp = getCoinHealth(coin)
+	if hp ~= nil and hp <= MIN_COIN_HEALTH then
+		return false
+	end
+	return true
+end
+
+local function getPriorityScore(coin: Instance, coinType: string?, playerPos: Vector3?): number
+	local rank = if coinType and COIN_PRIORITY_RANK[coinType] then COIN_PRIORITY_RANK[coinType] else 99
+	local dist = 0
+	if playerPos then
+		local coinPos = getInstancePosition(coin)
+		if coinPos then
+			dist = (coinPos - playerPos).Magnitude
+		end
+	end
+	return (rank * 10) + (dist * 0.01)
+end
+
+local function getClosestZoneName(): string?
+	local teleportsFolder = getMapTeleportsFolder()
+	local playerCFrame = getPlayerCFrame()
+	if not teleportsFolder or not playerCFrame then
+		return nil
+	end
+
+	local playerPos = playerCFrame.Position
+	local closestName: string? = nil
+	local closestDistance = math.huge
+	for _, zone in ipairs(teleportsFolder:GetChildren()) do
+		if not isExcludedZoneName(zone.Name) then
+			local zonePos = getInstancePosition(zone)
+			if zonePos then
+				local distance = (zonePos - playerPos).Magnitude
+				if distance < closestDistance then
+					closestDistance = distance
+					closestName = zone.Name
+				end
+			end
+		end
+	end
+	return closestName
+end
+
+local function collectFilteredCoins(itemsFolder: Instance): { Instance }
+	local coinsFolder = itemsFolder:FindFirstChild("Coins")
+	if not coinsFolder then
+		return {}
+	end
+
+	local playerCFrame = getPlayerCFrame()
+	local playerPos = if playerCFrame then playerCFrame.Position else nil
+	if not playerPos then
+		return {}
+	end
+	local selectedZone = if App.selectedZone == "Closest" then getClosestZoneName() or "All" else App.selectedZone
+	local hasTargetFilter = hasAnySelected(App.targetTypes) and App.targetTypes.Any ~= true
+
+	local priorityEntries: { { coin: Instance, score: number } } = {}
+	local fallbackCoinEntries: { { coin: Instance, score: number } } = {}
+	local unfilteredEntries: { { coin: Instance, score: number } } = {}
+	local areaAccessCache: { [string]: boolean } = {}
+
+	for _, coin in ipairs(coinsFolder:GetChildren()) do
+		if not App.alive then
+			break
+		end
+
+		local coinPos = getInstancePosition(coin)
+		if coinPos
+			and math.abs(coinPos.X - playerPos.X) <= COIN_SCAN_HALF_EXTENT
+			and math.abs(coinPos.Z - playerPos.Z) <= COIN_SCAN_HALF_EXTENT
+			and isCoinStillValid(coin)
+			and coin:GetAttribute("ID") ~= nil
+			and doesCoinMatchSelectedZone(coin, selectedZone)
+		then
+			local coinArea = getCoinArea(coin)
+			local canAccessArea = true
+			if coinArea and coinArea ~= "" then
+				local cachedAccess = areaAccessCache[coinArea]
+				if cachedAccess == nil then
+					cachedAccess = hasAreaAccess(coinArea)
+					areaAccessCache[coinArea] = cachedAccess
+				end
+				canAccessArea = cachedAccess
+			end
+			if canAccessArea then
+				local coinType = classifyCoinType(coin)
+				local score = getPriorityScore(coin, coinType, playerPos)
+				local entry = { coin = coin, score = score }
+
+				table.insert(unfilteredEntries, entry)
+				if hasTargetFilter and coinType ~= nil and App.targetTypes[coinType] == true then
+					table.insert(priorityEntries, entry)
+				elseif coinType == "Coins" then
+					table.insert(fallbackCoinEntries, entry)
+				end
+			end
+		end
+	end
+
+	local chosen
+	if hasTargetFilter then
+		chosen = if #priorityEntries > 0 then priorityEntries else fallbackCoinEntries
+	else
+		chosen = unfilteredEntries
+	end
+
+	table.sort(chosen, function(a, b)
+		return a.score < b.score
+	end)
+
+	local sortedCoins: { Instance } = {}
+	for _, entry in ipairs(chosen) do
+		table.insert(sortedCoins, entry.coin)
+	end
+
+	return sortedCoins
+end
+
+local function getNearestDiamondCoin(itemsFolder: Instance): Instance?
+	local coinsFolder = itemsFolder:FindFirstChild("Coins")
+	local playerCFrame = getPlayerCFrame()
+	if not coinsFolder or not playerCFrame then
+		return nil
+	end
+
+	local playerPos = playerCFrame.Position
+	local closestCoin: Instance? = nil
+	local closestDistance = math.huge
+	local areaAccessCache: { [string]: boolean } = {}
+	for _, coin in ipairs(coinsFolder:GetChildren()) do
+		if isCoinStillValid(coin)
+			and coin:GetAttribute("ID") ~= nil
+			and classifyCoinType(coin) == "Diamond"
+		then
+			local areaName = getCoinArea(coin)
+			local canAccess = true
+			if areaName and areaName ~= "" then
+				local cached = areaAccessCache[areaName]
+				if cached == nil then
+					cached = hasAreaAccess(areaName)
+					areaAccessCache[areaName] = cached
+				end
+				canAccess = cached
+			end
+			if canAccess then
+				local coinPos = getInstancePosition(coin)
+				if coinPos then
+					local distance = (coinPos - playerPos).Magnitude
+					if distance < closestDistance then
+						closestDistance = distance
+						closestCoin = coin
+					end
+				end
+			end
+		end
+	end
+	return closestCoin
+end
+
+local function getEquippedPetIds(itemsFolder: Instance?): { string }
+	local ids: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local function addId(value: any)
+		if value == nil then
+			return
+		end
+		local id = tostring(value)
+		if id ~= "" and not seen[id] then
+			seen[id] = true
+			table.insert(ids, id)
+		end
+	end
+	local lib = getLibrary()
+	local petCmds = lib and lib.PetCmds
+
+	if petCmds and type(petCmds.GetEquipped) == "function" then
+		local ok, equipped = pcall(petCmds.GetEquipped)
+		if ok and type(equipped) == "table" then
+			for _, petData in ipairs(equipped) do
+				if type(petData) == "table" and petData.uid then
+					addId(petData.uid)
+				elseif type(petData) == "string" then
+					addId(petData)
+				end
+			end
+		end
+	end
+
+	if itemsFolder then
+		local petsFolder = itemsFolder:FindFirstChild("Pets")
+		if petsFolder then
+			for _, child in ipairs(petsFolder:GetChildren()) do
+				if child:IsA("BasePart") or child:IsA("Model") then
+					local uid = child:GetAttribute("UID") or child:GetAttribute("uid") or child:GetAttribute("ID") or child.Name
+					addId(uid)
+				end
+			end
+		end
+	end
+
+	return ids
+end
+
+local function fireJoinCoin(coin: Instance, petIds: { string })
+	if #petIds == 0 then
+		return
+	end
+	local coinId = coin:GetAttribute("ID")
+	if coinId == nil then
+		return
+	end
+
+	local key = tostring(coinId)
+	local now = os.clock()
+	local lastJoin = joinCooldowns[key]
+	if joinPending[key] or (lastJoin and (now - lastJoin) < JOIN_COOLDOWN) then
+		return
+	end
+
+	joinPending[key] = true
+	table.insert(joinQueue, { coinId = coinId, key = key, petIds = table.clone(petIds) })
+	if joinQueueRunning then
+		return
+	end
+
+	joinQueueRunning = true
+	task.spawn(function()
+		while App.alive and #joinQueue > 0 do
+			local request = table.remove(joinQueue, 1)
+			local lib = getLibrary()
+			local network = lib and lib.Network
+			local signal = lib and lib.Signal
+			if network and type(network.Invoke) == "function" then
+				pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
+			elseif signal and type(signal.Fire) == "function" then
+				pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
+			end
+			joinCooldowns[request.key] = os.clock()
+			joinPending[request.key] = nil
+			if #joinQueue > 0 then
+				task.wait(JOIN_COOLDOWN)
+			end
+		end
+		joinQueueRunning = false
+	end)
+end
+
+local function trySelectCoin(coin: Instance, overridePetIds: { string }?)
+	if not App.alive or not (App.autofarmEnabled or App.diamondFarmEnabled) then
+		return
+	end
+	if not isCoinStillValid(coin) then
+		return
+	end
+	if coin:GetAttribute("ID") == nil then
+		return
+	end
+	if not canDoAction() then
+		return
+	end
+
+	local now = os.clock()
+	local lastTime = selectedCooldowns[coin]
+	if lastTime and (now - lastTime) < SELECT_COOLDOWN then
+		return
+	end
+
+	local lib = getLibrary()
+	local signal = lib and lib.Signal
+	if signal and type(signal.Fire) == "function" then
+		local ok = pcall(signal.Fire, "Select Coin", coin)
+		if ok then
+			selectedCooldowns[coin] = now
+			local petIds = overridePetIds or getEquippedPetIds(getItemsFolder())
+			fireJoinCoin(coin, petIds)
+		end
+	end
+end
+
+local function scanZonesFromMap(): { string }
+	local seen: { [string]: boolean } = {}
+	local names: { string } = {}
+	local teleportsFolder = getMapTeleportsFolder()
+
+	if teleportsFolder then
+		for _, child in ipairs(teleportsFolder:GetChildren()) do
+			local n = child.Name
+			if not isExcludedZoneName(n) and not seen[n] then
+				seen[n] = true
+				table.insert(names, n)
+			end
+		end
+	end
+
+	table.sort(names)
+
+	local options: { string } = { "All", "Closest" }
+	for _, name in ipairs(names) do
+		table.insert(options, name)
+	end
+
+	return options
+end
+
+local function getEggDropdownOptions(): { string }
+	local worldOrder: { [string]: number } = {
+		["Coins"] = 1,
+		["Fantasy Coins"] = 2,
+		["Tech Coins"] = 3,
+	}
+	local entries = {}
+	local lib = getLibrary()
+	local directory = lib and lib.Directory
+	local eggDirectory = directory and directory.Eggs
+	if type(eggDirectory) ~= "table" then
+		return {}
+	end
+
+	for eggId, eggData in pairs(eggDirectory) do
+		if type(eggData) == "table"
+			and eggData.hatchable == true
+			and eggData.isGolden ~= true
+		then
+			local eggName = tostring(eggData.displayName or eggId)
+			local normalizedName = string.lower(eggName)
+			local worldRank = worldOrder[eggData.currency]
+			local cost = tonumber(eggData.cost)
+			local isExclusive = string.find(normalizedName, "exclusive", 1, true) ~= nil
+				or eggData.exclusive == true
+
+			if worldRank and cost and not isExclusive then
+				table.insert(entries, {
+					name = eggName,
+					world = worldRank,
+					cost = cost,
+				})
+			end
+		end
+	end
+
+	table.sort(entries, function(a, b)
+		if a.world ~= b.world then
+			return a.world < b.world
+		end
+		if a.cost ~= b.cost then
+			return a.cost < b.cost
+		end
+		return a.name < b.name
+	end)
+
+	local options: { string } = {}
+	for _, entry in ipairs(entries) do
+		table.insert(options, entry.name)
+	end
+	return options
+end
+
+local function getDirectoryEggOptions(zoneName: string): { string }
+	local directory = ReplicatedStorage:FindFirstChild("__DIRECTORY")
+	local eggsRoot = directory and directory:FindFirstChild("Eggs")
+	local zoneFolder = eggsRoot and eggsRoot:FindFirstChild(zoneName)
+	local options: { string } = {}
+	if zoneFolder then
+		for _, egg in ipairs(zoneFolder:GetChildren()) do
+			if egg:IsA("Folder") or egg:IsA("ModuleScript") then
+				table.insert(options, egg.Name)
+			end
+		end
+	end
+	table.sort(options)
+	return options
+end
+
+local function resolveAutoHatchEggId(): string?
+	if App.selectedEgg == "" then
+		return nil
+	end
+
+	local lib = getLibrary()
+	local directory = lib and lib.Directory
+	local eggDirectory = directory and directory.Eggs
+	if type(eggDirectory) ~= "table" then
+		return nil
+	end
+
+	local baseEggId: string? = nil
+	for eggId, eggData in pairs(eggDirectory) do
+		if type(eggData) == "table"
+			and eggData.isGolden ~= true
+			and (tostring(eggId) == App.selectedEgg or eggData.displayName == App.selectedEgg)
+		then
+			baseEggId = tostring(eggId)
+			break
+		end
+	end
+	if not baseEggId then
+		return nil
+	end
+
+	if App.enableGoldenEggs then
+		for eggId, eggData in pairs(eggDirectory) do
+			if type(eggData) == "table"
+				and eggData.isGolden == true
+				and eggData.hatchable == true
+				and eggData.eggRequired == baseEggId
+			then
+				return tostring(eggId)
+			end
+		end
+	end
+
+	return baseEggId
+end
+
+local function resolveZoneEggId(zoneName: string): string?
+	local lib = getLibrary()
+	local directory = lib and lib.Directory
+	local eggDirectory = directory and directory.Eggs
+	if type(eggDirectory) ~= "table" then
+		return nil
+	end
+
+	local zoneLower = string.lower(zoneName)
+	local candidates: { { id: string, cost: number, isGolden: boolean } } = {}
+	for eggId, eggData in pairs(eggDirectory) do
+		if type(eggData) == "table" and eggData.hatchable == true then
+			local idStr = tostring(eggId)
+			local display = string.lower(tostring(eggData.displayName or idStr))
+			local matchesZone = false
+			if zoneName == "Christmas" and (string.find(display, "christmas", 1, true) or string.find(string.lower(idStr), "christmas", 1, true)) then
+				matchesZone = true
+			elseif zoneName == "Spawn Eggs" and (tostring(eggData.currency or "") == "Coins" or string.find(display, "spawn", 1, true)) then
+				matchesZone = true
+			elseif zoneName == "Fantasy Eggs" and (tostring(eggData.currency or "") == "Fantasy Coins" or string.find(display, "fantasy", 1, true)) then
+				matchesZone = true
+			elseif zoneName == "Other" and string.find(display, zoneLower, 1, true) then
+				matchesZone = true
+			end
+			if matchesZone then
+				table.insert(candidates, {
+					id = idStr,
+					cost = tonumber(eggData.cost) or 0,
+					isGolden = eggData.isGolden == true,
+				})
+			end
+		end
+	end
+
+	table.sort(candidates, function(a, b)
+		if a.isGolden ~= b.isGolden then
+			return (not a.isGolden) and b.isGolden
+		end
+		return a.cost > b.cost
+	end)
+
+	local baseEgg = candidates[1]
+	if not baseEgg then
+		return nil
+	end
+	if App.enableGoldenEggs then
+		for _, cand in ipairs(candidates) do
+			if cand.isGolden then
+				return cand.id
+			end
+		end
+	end
+	return baseEgg.id
+end
+
+local function getClosestNearbyEggId(includeGolden: boolean?): string?
+	local playerCFrame = getPlayerCFrame()
+	local mapFolder = getMapFolder()
+	local eggsRoot = mapFolder and mapFolder:FindFirstChild("Eggs")
+	local lib = getLibrary()
+	local directory = lib and lib.Directory
+	local eggDirectory = directory and directory.Eggs
+	if not playerCFrame or not eggsRoot or type(eggDirectory) ~= "table" then
+		return nil
+	end
+
+	local playerPosition = playerCFrame.Position
+	local closestEggId: string? = nil
+	local closestDistance = PROXIMITY_HATCH_RADIUS
+	for _, egg in ipairs(eggsRoot:GetDescendants()) do
+		if egg:IsA("Model") and egg.Name == "Egg Capsule" then
+			local eggId = egg:GetAttribute("ID")
+			local eggData = if typeof(eggId) == "string" then eggDirectory[eggId] else nil
+			local isUnlocked = egg:GetAttribute("Unlocked")
+			if typeof(eggId) == "string"
+				and isUnlocked ~= false
+				and type(eggData) == "table"
+				and eggData.hatchable == true
+				and (includeGolden == true or eggData.isGolden ~= true)
+			then
+				local eggPosition = getInstancePosition(egg)
+				if eggPosition then
+					local distance = (eggPosition - playerPosition).Magnitude
+					if distance <= closestDistance then
+						closestDistance = distance
+						closestEggId = eggId
+					end
+				end
+			end
+		end
+	end
+	return closestEggId
+end
+
+local function isInventoryFull(): boolean
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	if not save or type(save.Get) ~= "function" then
+		return false
+	end
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" then
+		return false
+	end
+	local pets = data.Pets
+	local maxPets = tonumber(data.MaxPets) or tonumber(data.PetEquippedMax)
+	if type(pets) == "table" and maxPets and maxPets > 0 then
+		return #pets >= maxPets
+	end
+	return false
+end
+
+local function getFastHatchArgs(eggId: string): (string, boolean, boolean)
+	if App.fastHatchMode == "3x" then
+		return eggId, true, false
+	elseif App.fastHatchMode == "8x" then
+		return eggId, false, true
+	end
+	return eggId, App.enableGoldenEggs == true, false
+end
+
+local function requestHatch(eggId: string): boolean
+	if not App.alive or not canDoAction() then
+		return false
+	end
+	if isInventoryFull() then
+		return false
+	end
+
+	local isAlternateVersion = isAlternateThingsVersion()
+	local ok, bought, response
+
+	if isAlternateVersion or isTargetFastHatchGame() then
+		local hatchRemote = getBuyEggRemote()
+		if not hatchRemote then
+			if os.clock() - lastHatchWarningAt >= 3 then
+				lastHatchWarningAt = os.clock()
+				warn("Auto hatch could not resolve the Buy Egg remote")
+			end
+			return false
+		end
+		local idArg, arg2, arg3 = getFastHatchArgs(eggId)
+		ok, bought, response = pcall(hatchRemote.InvokeServer, hatchRemote, idArg, arg2, arg3)
+	else
+		local hatchRemote = ReplicatedStorage:GetChildren()[7]
+		if not hatchRemote or not hatchRemote:IsA("RemoteFunction") then
+			if os.clock() - lastHatchWarningAt >= 3 then
+				lastHatchWarningAt = os.clock()
+				warn("Auto hatch remote unavailable at ReplicatedStorage child 7")
+			end
+			return false
+		end
+		ok, bought, response = pcall(
+			hatchRemote.InvokeServer,
+			hatchRemote,
+			eggId,
+			true,
+			true
+		)
+	end
+	local accepted = ok and (bought == true or bought == nil)
+	if accepted then
+		App.fastHatchCount += 1
+	elseif App.alive and os.clock() - lastHatchWarningAt >= 3 then
+		lastHatchWarningAt = os.clock()
+		warn("Auto hatch request failed:", eggId, if ok then response else bought)
+	end
+	return accepted
+end
+
+local function getEnchantDropdownOptions(): { string }
+	local options: { string } = {}
+	local lib = getLibrary()
+	local directory = lib and lib.Directory
+	local powersDirectory = directory and directory.Powers
+	if type(powersDirectory) == "table" then
+		for enchantName in pairs(powersDirectory) do
+			if typeof(enchantName) == "string" then
+				table.insert(options, enchantName)
+			end
+		end
+	end
+	table.sort(options)
+	return options
+end
+
+local function areStringListsEqual(a: { string }, b: { string }): boolean
+	if #a ~= #b then
+		return false
+	end
+	for i = 1, #a do
+		if a[i] ~= b[i] then
+			return false
+		end
+	end
+	return true
+end
+
+local function getCoinTargetPosition(coin: Instance): Vector3?
+	if not isCoinStillValid(coin) then
+		return nil
+	end
+	return getInstancePosition(coin)
+end
+
+local function findPetInstances(itemsFolder: Instance?): { Instance }
+	local pets: { Instance } = {}
+	local playerTag = tostring(localPlayer.UserId)
+
+	local function isOwnedPet(candidate: Instance): boolean
+		local ownerAttr = candidate:GetAttribute("Owner")
+			or candidate:GetAttribute("owner")
+			or candidate:GetAttribute("UserId")
+			or candidate:GetAttribute("Player")
+
+		if ownerAttr ~= nil then
+			return ownerAttr == localPlayer
+				or tostring(ownerAttr) == localPlayer.Name
+				or tostring(ownerAttr) == playerTag
+		end
+
+		local ownerVal = candidate:FindFirstChild("Owner") or candidate:FindFirstChild("owner")
+		if ownerVal then
+			if ownerVal:IsA("ObjectValue") then
+				return ownerVal.Value == localPlayer
+			elseif ownerVal:IsA("StringValue") or ownerVal:IsA("IntValue") or ownerVal:IsA("NumberValue") then
+				local v = tostring(ownerVal.Value)
+				return v == localPlayer.Name or v == playerTag
+			end
+		end
+
+		return true
+	end
+
+	local function scanContainer(container: Instance)
+		for _, child in ipairs(container:GetChildren()) do
+			if (child:IsA("Model") or child:IsA("BasePart")) and isOwnedPet(child) then
+				table.insert(pets, child)
+			end
+		end
+	end
+
+	if itemsFolder then
+		for name, enabled in pairs(PET_CONTAINER_NAMES) do
+			if enabled then
+				local folder = itemsFolder:FindFirstChild(name)
+				if folder then
+					scanContainer(folder)
+				end
+			end
+		end
+	end
+
+	local character = localPlayer.Character
+	if character then
+		local charPets = character:FindFirstChild("Pets")
+		if charPets then
+			scanContainer(charPets)
+		end
+	end
+
+	return pets
+end
+
+local function getPetInstanceUid(pet: Instance): string?
+	local uid = pet:GetAttribute("UID") or pet:GetAttribute("uid") or pet:GetAttribute("ID")
+	if uid ~= nil then
+		return tostring(uid)
+	end
+	return nil
+end
+
+local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, itemsFolder: Instance?): { [string]: Instance }
+	local newlyAssigned: { [string]: Instance } = {}
+	local equippedIds: { [string]: boolean } = {}
+	local assignedCounts: { [Instance]: number } = {}
+
+	for _, petId in ipairs(petIds) do
+		equippedIds[petId] = true
+		local assigned = singlePetTargets[petId]
+		if assigned and isCoinStillValid(assigned) then
+			assignedCounts[assigned] = (assignedCounts[assigned] or 0) + 1
+		else
+			singlePetTargets[petId] = nil
+		end
+	end
+	for petId in pairs(singlePetTargets) do
+		if not equippedIds[petId] then
+			singlePetTargets[petId] = nil
+		end
+	end
+
+	for _, petId in ipairs(petIds) do
+		if not singlePetTargets[petId] and #coins > 0 then
+			local chosen = coins[1]
+			local chosenCount = assignedCounts[chosen] or 0
+			for _, coin in ipairs(coins) do
+				local assignedCount = assignedCounts[coin] or 0
+				if assignedCount < chosenCount then
+					chosen = coin
+					chosenCount = assignedCount
+				end
+			end
+			singlePetTargets[petId] = chosen
+			newlyAssigned[petId] = chosen
+			assignedCounts[chosen] = chosenCount + 1
+		end
+	end
+
+	table.clear(singlePetInstanceTargets)
+	local pets = findPetInstances(itemsFolder)
+	local petsByUid: { [string]: Instance } = {}
+	for _, pet in ipairs(pets) do
+		local uid = getPetInstanceUid(pet)
+		if uid then
+			petsByUid[uid] = pet
+		end
+	end
+	for index, petId in ipairs(petIds) do
+		local pet = petsByUid[petId] or pets[index]
+		local coin = singlePetTargets[petId]
+		if pet and coin then
+			singlePetInstanceTargets[pet] = coin
+		end
+	end
+	return newlyAssigned
+end
+
+local function positionPetsBulk(destPos: Vector3, itemsFolder: Instance?)
+	local pets = findPetInstances(itemsFolder)
+	local count = #pets
+	if count == 0 then
+		return
+	end
+
+	for i, pet in ipairs(pets) do
+		if not App.alive or not App.petInfiniteSpeedEnabled then
+			return
+		end
+		if pet.Parent then
+			local angle = ((i - 1) / math.max(count, 1)) * math.pi * 2
+			local radius = if count == 1 then 0 else 2.0
+			local targetPos = destPos + Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
+			setPetPosition(pet, targetPos)
+		end
+	end
+end
+
+local function positionPetsSingle(coins: { Instance }, itemsFolder: Instance?)
+	if #coins == 0 then
+		return
+	end
+	local pets = findPetInstances(itemsFolder)
+	for _, pet in ipairs(pets) do
+		if not App.alive or not App.petInfiniteSpeedEnabled then
+			return
+		end
+		local coin = singlePetInstanceTargets[pet]
+		local pos = coin and getCoinTargetPosition(coin)
+		if pet.Parent and pos then
+			setPetPosition(pet, pos)
+		end
+	end
+end
+
+local function positionPetsForTargets(
+	targets: { Instance },
+	preferredTarget: Instance?,
+	itemsFolder: Instance?
+)
+	if not App.alive or not App.petInfiniteSpeedEnabled then
+		return
+	end
+
+	if App.farmingMode == "Single" then
+		positionPetsSingle(targets, itemsFolder)
+	elseif preferredTarget then
+		local targetPos = getCoinTargetPosition(preferredTarget)
+		if targetPos then
+			positionPetsBulk(targetPos, itemsFolder)
+		end
+	end
+
+	lastPetPositionAt = os.clock()
+end
+
+local function createWindowSafe()
+    local firstError = "no result"
+    local ok, win = pcall(function()
+        return Rayfield:CreateWindow({
+            Name = "EnvixHub",
+            LoadingTitle = "EnvixHub",
+            LoadingSubtitle = "Farm, Player & Collection",
+            Configuration = {
+                AutoSave = true,
+                AutoLoad = true,
+                FileName = "EnvixHub",
+                CustomFolder = "EnvixHub",
+            },
+            Theme = "rose",
+        })
+    end)
+    if ok and win then return win, nil end
+    firstError = tostring(win)
+
+    local okAlt, winAlt = pcall(function()
+        return Rayfield:CreateWindow({
+                Title = "EnvixHub",
+            Subtitle = "Farm, Player & Collection",
+            Configuration = {
+                AutoSave = true,
+                AutoLoad = true,
+                FileName = "EnvixHub",
+                CustomFolder = "EnvixHub",
+            },
+            Theme = "rose",
+        })
+    end)
+    if okAlt and winAlt then return winAlt, nil end
+    return nil, "CreateWindow failed (Name format: " .. firstError .. "; Title format: " .. tostring(winAlt) .. ")"
+end
+
+local function teleportCharacterTo(position: Vector3): boolean
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not root or not root:IsA("BasePart") then
+		return false
+	end
+	root.CFrame = CFrame.new(position) * (root.CFrame - root.Position)
+	return true
+end
+
+local function isWorldRewardAvailable(rewardName: string): boolean
+	local mapFolder = getMapFolder()
+	local interactiveFolder = mapFolder and mapFolder:FindFirstChild("Interactive")
+	local rewardArea = interactiveFolder and interactiveFolder:FindFirstChild(rewardName)
+	local pad = rewardArea and rewardArea:FindFirstChild("Pad")
+	local billboard = pad and pad:FindFirstChild("BillboardGui")
+	local timer = billboard and billboard:FindFirstChild("Timer")
+	if not timer or not timer:IsA("TextLabel") then
+		return false
+	end
+
+	local timerText = normalizeText(timer.Text)
+	local hours, minutes, seconds = string.match(timerText, "^(%d+):(%d+):(%d+)$")
+	if hours and minutes and seconds then
+		return (tonumber(hours) or 0) * 3600
+			+ (tonumber(minutes) or 0) * 60
+			+ (tonumber(seconds) or 0) <= 0
+	end
+
+	local totalMinutes, remainingSeconds = string.match(timerText, "^(%d+):(%d+)$")
+	if totalMinutes and remainingSeconds then
+		return (tonumber(totalMinutes) or 0) * 60 + (tonumber(remainingSeconds) or 0) <= 0
+	end
+
+	return string.find(timerText, "ready", 1, true) ~= nil
+		or string.find(timerText, "claim", 1, true) ~= nil
+		or string.find(timerText, "available", 1, true) ~= nil
+end
+
+local function createTabSafe(win: any, tabName: string): any
+	if not win or type(win.CreateTab) ~= "function" then
+		return nil
+	end
+	local ok, tab = pcall(function()
+		return win:CreateTab({ name = tabName })
+	end)
+	if ok then
+		return tab
+	end
+	return nil
+end
+
+-- Rayfield Gen2 Window & Tabs
+local window, windowError = createWindowSafe()
+if not window then
+    showStartupError(windowError or "Rayfield did not create a window")
+    return
+end
+local farmTab = createTabSafe(window, "Farm")
+local playerTab = createTabSafe(window, "Player")
+local diamondTab = createTabSafe(window, "Diamond")
+local petsTab = createTabSafe(window, "Pets")
+local miscTab = createTabSafe(window, "Misc")
+local statsTab = createTabSafe(window, "Stats")
+
+local statsControls: { [string]: any } = {}
+if statsTab then
+	pcall(function()
+		statsTab:CreateSection({ name = "Currency Rates" })
+	end)
+	if type(statsTab.CreateText) == "function" then
+		local statRows = {
+			{ name = "Gingerbread", icon = "cookie" },
+			{ name = "Rainbow Coins", icon = "rainbow" },
+			{ name = "Diamonds", icon = "gem" },
+			{ name = "Tech Coins", icon = "cpu" },
+			{ name = "Coins", icon = "coins" },
+			{ name = "Fantasy Coins", icon = "coins" },
+		}
+		for _, row in ipairs(statRows) do
+			local ok, textRow = pcall(function()
+				return statsTab:CreateText({
+					name = row.name,
+					text = "0 / min",
+					icon = row.icon,
+				})
+			end)
+			if ok and textRow then
+				statsControls[row.name == "Diamonds" and "Gems" or row.name] = textRow
+			end
+		end
+	end
+end
+
+local eggOptions = getEggDropdownOptions()
+local enchantOptions = getEnchantDropdownOptions()
+local eggDropdown: any = nil
+
+if petsTab and type(petsTab.CreateDropdown) == "function" then
+	if isTargetFastHatchGame() then
+		pcall(function()
+			petsTab:CreateSection("Fast Hatch")
+		end)
+		pcall(function()
+			petsTab:CreateDropdown({
+				Name = "Zone",
+				Flag = "Pets_FastHatchZone",
+				Options = FAST_HATCH_ZONES,
+				CurrentOption = { App.fastHatchZone },
+				MultipleOptions = false,
+				Callback = function(option: any)
+					if not App.alive then
+						return
+					end
+					local chosen = if typeof(option) == "table"
+						then tostring(option[1] or "Christmas")
+						else tostring(option or "Christmas")
+					App.fastHatchZone = chosen
+					App.selectedEgg = ""
+					local options = getDirectoryEggOptions(chosen)
+					if eggDropdown and type(eggDropdown.Refresh) == "function" then
+						pcall(function()
+							eggDropdown:Refresh(options, true)
+						end)
+					end
+				end,
+			})
+		end)
+		pcall(function()
+			eggDropdown = petsTab:CreateDropdown({
+				Name = "Egg",
+				Flag = "Pets_Egg",
+				Options = getDirectoryEggOptions(App.fastHatchZone),
+				CurrentOption = {},
+				MultipleOptions = false,
+				Callback = function(option: any)
+					if App.alive then
+						App.selectedEgg = if typeof(option) == "table"
+							then tostring(option[1] or "")
+							else tostring(option or "")
+					end
+				end,
+			})
+		end)
+		pcall(function()
+			petsTab:CreateToggle({
+				Name = "Auto Hatch",
+				Flag = "Pets_AutoHatch",
+				CurrentValue = false,
+				Callback = function(value: boolean)
+					if App.alive then
+						App.autoHatchEnabled = value == true
+					end
+				end,
+			})
+		end)
+		pcall(function()
+			petsTab:CreateSlider({
+				Name = "Delay (s)",
+				Flag = "Pets_FastHatchDelay",
+				Range = { 0.01, 0.5 },
+				Increment = 0.01,
+				CurrentValue = math.clamp(App.fastHatchDelay, 0.01, 0.5),
+				Callback = function(value: number)
+					if App.alive then
+						App.fastHatchDelay = math.clamp(value, 0.01, 0.5)
+					end
+				end,
+			})
+		end)
+	end
+
+	if not isTargetFastHatchGame() then
+	pcall(function()
+		petsTab:CreateSection("Auto Hatch")
+	end)
+	pcall(function()
+		eggDropdown = petsTab:CreateDropdown({
+			Name = "Egg",
+			Flag = "Pets_Egg",
+			Options = eggOptions,
+			CurrentOption = {},
+			MultipleOptions = false,
+			Callback = function(option: any)
+				if not App.alive then
+					return
+				end
+				App.selectedEgg = if typeof(option) == "table"
+					then tostring(option[1] or "")
+					else tostring(option or "")
+			end,
+		})
+	end)
+
+	pcall(function()
+		petsTab:CreateToggle({
+			Name = "Auto Hatch",
+			Flag = "Pets_AutoHatch",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					App.autoHatchEnabled = value == true
+				end
+			end,
+		})
+	end)
+	pcall(function()
+		petsTab:CreateSlider({
+			Name = "Hatch Cooldown",
+			Flag = "Pets_HatchCooldown",
+			Range = { 0.05, 1 },
+			Increment = 0.05,
+			CurrentValue = App.hatchCooldown,
+			Callback = function(value: number)
+				if App.alive then
+					App.hatchCooldown = math.clamp(value, 0.05, 1)
+				end
+			end,
+		})
+	end)
+
+	pcall(function()
+		petsTab:CreateToggle({
+			Name = "Egg Hider",
+			Flag = "Pets_EggHider",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					setEggHiderEnabled(value == true)
+				end
+			end,
+		})
+	end)
+
+	pcall(function()
+		petsTab:CreateToggle({
+			Name = "Enable Golden Eggs",
+			Flag = "Pets_EnableGoldenEggs",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					App.enableGoldenEggs = value == true
+				end
+			end,
+		})
+	end)
+
+	pcall(function()
+		petsTab:CreateToggle({
+			Name = "Proximity Hatch",
+			Flag = "Pets_ProximityHatch",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					App.proximityHatchEnabled = value == true
+				end
+			end,
+		})
+	end)
+
+	if isTargetFastHatchGame() then
+		pcall(function()
+			petsTab:CreateSection("Fast Hatch (7234649303)")
+		end)
+		pcall(function()
+			petsTab:CreateDropdown({
+				Name = "Zone",
+				Flag = "Pets_FastHatchZone",
+				Options = FAST_HATCH_ZONES,
+				CurrentOption = { App.fastHatchZone },
+				MultipleOptions = false,
+				Callback = function(option: any)
+					if not App.alive then
+						return
+					end
+					local chosen = if typeof(option) == "table"
+						then tostring(option[1] or "Christmas")
+						else tostring(option or "Christmas")
+					App.fastHatchZone = chosen
+					App.selectedEgg = ""
+					local options = getDirectoryEggOptions(chosen)
+					if eggDropdown and type(eggDropdown.Refresh) == "function" then
+						pcall(function()
+							eggDropdown:Refresh(options, true)
+						end)
+					end
+				end,
+			})
+		end)
+		pcall(function()
+			petsTab:CreateDropdown({
+				Name = "Hatch Mode",
+				Flag = "Pets_FastHatchMode",
+				Options = { "1x", "3x", "8x" },
+				CurrentOption = { App.fastHatchMode },
+				MultipleOptions = false,
+				Callback = function(option: any)
+					if not App.alive then
+						return
+					end
+					local chosen = if typeof(option) == "table"
+						then tostring(option[1] or "1x")
+						else tostring(option or "1x")
+					if chosen == "1x" or chosen == "3x" or chosen == "8x" then
+						App.fastHatchMode = chosen
+					end
+				end,
+			})
+		end)
+		if type(petsTab.CreateInput) == "function" then
+			pcall(function()
+				petsTab:CreateInput({
+					Name = "Delay (s)",
+					Flag = "Pets_FastHatchDelay",
+					PlaceholderText = "0.12 (min 0.01)",
+					RemoveTextAfterFocusLost = false,
+					Callback = function(text: string)
+						if not App.alive then
+							return
+						end
+						local parsed = tonumber(text)
+						if parsed then
+							App.fastHatchDelay = math.max(0.01, parsed)
+						end
+					end,
+				})
+			end)
+		end
+	end
+	end
+
+	if not isTargetFastHatchGame() then
+	pcall(function()
+		petsTab:CreateSection("Enchant")
+	end)
+	pcall(function()
+		petsTab:CreateDropdown({
+			Name = "Enchant",
+			Flag = "Pets_Enchant",
+			Options = enchantOptions,
+			CurrentOption = {},
+			MultipleOptions = false,
+			Callback = function(option: any)
+				if not App.alive then
+					return
+				end
+				App.selectedEnchant = if typeof(option) == "table"
+					then tostring(option[1] or "")
+					else tostring(option or "")
+			end,
+		})
+	end)
+	end
+end
+
+local currentZoneOptions = scanZonesFromMap()
+local zoneDropdown: any = nil
+
+if farmTab and type(farmTab.CreateDropdown) == "function" then
+	pcall(function()
+		zoneDropdown = farmTab:CreateDropdown({
+			Name = "Target Zone",
+			Flag = "Farm_TargetZone",
+			Options = currentZoneOptions,
+			CurrentOption = { App.selectedZone },
+			MultipleOptions = false,
+			Callback = function(option: any)
+				if not App.alive then
+					return
+				end
+				local chosen = if typeof(option) == "table" then tostring(option[1] or "All") else tostring(option or "All")
+				App.selectedZone = if chosen ~= "" and not isExcludedZoneName(chosen) then chosen else "All"
+				latestTargetCoin = nil
+			end,
+		})
+	end)
+
+	local function syncTargetCoinSelection(options: any)
+		if not App.alive then
+			return
+		end
+		if typeof(options) == "table" then
+			local rebuilt: { [string]: boolean } = {}
+			for k, v in pairs(options) do
+				if typeof(k) == "number" and typeof(v) == "string" and validCoinTypeSet[v] then
+					rebuilt[v] = true
+				elseif typeof(k) == "string" and v == true and validCoinTypeSet[k] then
+					rebuilt[k] = true
+				end
+			end
+			App.targetTypes = if rebuilt.Any then { Any = true } else rebuilt
+		elseif typeof(options) == "string" and validCoinTypeSet[options] then
+			if options == "Any" then
+				App.targetTypes = if App.targetTypes.Any then {} else { Any = true }
+			else
+				App.targetTypes.Any = false
+				if App.targetTypes[options] then
+					App.targetTypes[options] = false
+				else
+					App.targetTypes[options] = true
+				end
+			end
+		end
+		latestTargetCoin = nil
+	end
+
+	pcall(function()
+		farmTab:CreateDropdown({
+			Name = "Target Coin",
+			Flag = "Farm_TargetCoin",
+			Options = COIN_TYPE_NAMES,
+			CurrentOption = {},
+			MultipleOptions = true,
+			Callback = syncTargetCoinSelection,
+		})
+	end)
+
+	local function syncFarmingMode(option: any)
+		if not App.alive then
+			return
+		end
+		local chosen = if typeof(option) == "table" then tostring(option[1] or "Bulk") else tostring(option or "Bulk")
+		local nextMode = if chosen == "Single" or chosen == "Bulk" then chosen else "Bulk"
+		if nextMode ~= App.farmingMode then
+			App.farmingMode = nextMode
+			table.clear(singlePetTargets)
+			table.clear(singlePetInstanceTargets)
+		end
+	end
+
+	pcall(function()
+		farmTab:CreateDropdown({
+			Name = "Farming Mode",
+			Flag = "Farm_FarmingMode",
+			Options = FARMING_MODES,
+			CurrentOption = { App.farmingMode },
+			MultipleOptions = false,
+			Callback = syncFarmingMode,
+		})
+	end)
+end
+
+if farmTab and type(farmTab.CreateToggle) == "function" then
+	pcall(function()
+		farmTab:CreateToggle({
+			Name = "Autofarm",
+			Flag = "Farm_Autofarm",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if App.alive then
+					App.autofarmEnabled = val == true
+					if not App.autofarmEnabled then
+						latestTargetCoin = nil
+						table.clear(queuedCoins)
+						table.clear(singlePetTargets)
+						table.clear(singlePetInstanceTargets)
+					end
+				end
+			end,
+		})
+	end)
+
+	pcall(function()
+		farmTab:CreateToggle({
+			Name = "Instant Pickup (Orbs & Lootbags)",
+			Flag = "Collection_InstantPickup",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if App.alive then
+					App.instantPickupEnabled = val == true
+				end
+			end,
+		})
+	end)
+
+	pcall(function()
+		farmTab:CreateToggle({
+			Name = "Inf Pet Speed",
+			Flag = "Farm_InfPetSpeed",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if App.alive then
+					App.petInfiniteSpeedEnabled = val == true
+				end
+			end,
+		})
+	end)
+
+	pcall(function()
+		farmTab:CreateToggle({
+			Name = "AutoClaim Playtime",
+			Flag = "Farm_AutoClaimPlaytime",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if App.alive then
+					App.autoClaimPlaytimeEnabled = val == true
+				end
+			end,
+		})
+	end)
+
+	pcall(function()
+		farmTab:CreateSection("Auto Boosts")
+	end)
+
+	pcall(function()
+		farmTab:CreateToggle({
+			Name = "Auto Triple Coins",
+			Flag = "Farm_AutoTripleCoins",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if App.alive then
+					App.autoTripleCoinsEnabled = val == true
+				end
+			end,
+		})
+	end)
+
+	pcall(function()
+		farmTab:CreateToggle({
+			Name = "Auto Triple Damage",
+			Flag = "Farm_AutoTripleDamage",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if App.alive then
+					App.autoTripleDamageEnabled = val == true
+				end
+			end,
+		})
+	end)
+end
+
+-- Player Tab
+if playerTab and type(playerTab.CreateToggle) == "function" then
+	pcall(function()
+		playerTab:CreateToggle({
+			Name = "MoveSpeed Override",
+			Flag = "Player_MoveSpeedOverride",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if not App.alive then
+					return
+				end
+				App.moveSpeedEnabled = val == true
+				local hum = getHumanoid()
+				if hum then
+					hum.WalkSpeed = if App.moveSpeedEnabled then App.targetWalkSpeed else DEFAULT_WALK_SPEED
+				end
+			end,
+		})
+	end)
+end
+
+if playerTab and type(playerTab.CreateSlider) == "function" then
+	pcall(function()
+		playerTab:CreateSlider({
+			Name = "MoveSpeed Value",
+			Flag = "Player_MoveSpeedValue",
+			Range = { 16, 120 },
+			Increment = 1,
+			CurrentValue = App.targetWalkSpeed,
+			Callback = function(val: number)
+				if not App.alive then
+					return
+				end
+				App.targetWalkSpeed = val
+				if App.moveSpeedEnabled then
+					local hum = getHumanoid()
+					if hum then
+						hum.WalkSpeed = val
+					end
+				end
+			end,
+		})
+	end)
+end
+
+local function killEverything()
+	if not App.alive then
+		return
+	end
+	App.alive = false
+	setPotatoModeEnabled(false)
+	setLowVfxEnabled(false)
+	stopOrbStickTracking(true)
+	restoreLootbagCollisions()
+	App.antiAfkEnabled = false
+	App.diamondFarmEnabled = false
+	App.autoClaimRewardsEnabled = false
+	App.autoTripleCoinsEnabled = false
+	App.autoTripleDamageEnabled = false
+	App.autoClaimPlaytimeEnabled = false
+	App.autoHatchEnabled = false
+	App.proximityHatchEnabled = false
+	diamondTargetCoin = nil
+	if antiAfkConnection then
+		pcall(function()
+			antiAfkConnection:Disconnect()
+		end)
+		antiAfkConnection = nil
+	end
+	App.autofarmEnabled = false
+	App.petInfiniteSpeedEnabled = false
+	App.instantPickupEnabled = false
+	App.autoCollectOrbsEnabled = false
+	App.autoCollectLootbagsEnabled = false
+	App.moveSpeedEnabled = false
+	latestTargetCoin = nil
+	table.clear(queuedCoins)
+
+	for i = #App.cleanups, 1, -1 do
+		local cleanupFn = App.cleanups[i]
+		App.cleanups[i] = nil
+		pcall(cleanupFn)
+	end
+
+	if window and type(window.Unload) == "function" then
+		pcall(function()
+			window:Unload()
+		end)
+	end
+end
+
+-- Diamond Tab
+if diamondTab and type(diamondTab.CreateToggle) == "function" then
+	pcall(function()
+		diamondTab:CreateToggle({
+			Name = "Diamond Farm",
+			Flag = "Diamond_Farm",
+			Description = "Go to the nearest diamond breakable and attack it with equipped pets.",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if not App.alive then
+					return
+				end
+				App.diamondFarmEnabled = val == true
+				diamondTargetCoin = nil
+				latestTargetCoin = nil
+				table.clear(queuedCoins)
+			end,
+		})
+	end)
+	pcall(function()
+		diamondTab:CreateToggle({
+			Name = "Auto Claim Rewards",
+			Flag = "Diamond_AutoClaimRewards",
+			Description = "Cycle through Shop, the two reward spots, then return to Shop while enabled.",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if not App.alive then
+					return
+				end
+				App.autoClaimRewardsEnabled = val == true
+				if App.autoClaimRewardsEnabled then
+					diamondTargetCoin = nil
+					latestTargetCoin = nil
+					table.clear(queuedCoins)
+				end
+			end,
+		})
+	end)
+end
+
+-- Misc Tab
+local THEME_OPTIONS: { string } = { "Rose", "Frost", "Copper", "Diamond", "Gold" }
+local CUSTOM_THEMES: { [string]: any } = {
+	Frost = {
+		WindowColor = ColorSequence.new(Color3.fromRGB(15, 24, 39), Color3.fromRGB(21, 37, 57)),
+		ShadowColor = Color3.fromRGB(5, 11, 20),
+		ContentColor = Color3.fromRGB(219, 237, 255),
+		TitlingColor = Color3.fromRGB(240, 248, 255),
+		TabColor = Color3.fromRGB(201, 226, 250),
+		TabBackground = ColorSequence.new(Color3.fromRGB(31, 60, 91), Color3.fromRGB(39, 78, 114)),
+		TabStroke = ColorSequence.new(Color3.fromRGB(78, 143, 196), Color3.fromRGB(128, 191, 235)),
+		AccentColor = Color3.fromRGB(117, 197, 255),
+		AccentStroke = Color3.fromRGB(172, 222, 255),
+		AccentGlow = 0.35,
+		SliderProgress = ColorSequence.new(Color3.fromRGB(65, 151, 221), Color3.fromRGB(117, 197, 255)),
+		SliderStroke = Color3.fromRGB(129, 199, 247),
+		ToggleTrack = Color3.fromRGB(36, 61, 87),
+		ToggleTrackTransparency = 0,
+		ToggleKnobOff = Color3.fromRGB(148, 183, 212),
+		ToggleKnobOffTransparency = 0,
+		DarkToggleOverlay = false,
+		DropdownHighlight = Color3.fromRGB(41, 91, 132),
+		FieldBackground = Color3.fromRGB(25, 43, 64),
+		PlaceholderColor = Color3.fromRGB(143, 174, 202),
+		NeutralButton = Color3.fromRGB(36, 65, 94),
+		NeutralButtonHover = Color3.fromRGB(47, 86, 122),
+		NeutralButtonStroke = Color3.fromRGB(79, 139, 188),
+	},
+	Copper = {
+		WindowColor = ColorSequence.new(Color3.fromRGB(32, 18, 12), Color3.fromRGB(55, 27, 16)),
+		ShadowColor = Color3.fromRGB(12, 6, 3),
+		ContentColor = Color3.fromRGB(255, 229, 207),
+		TitlingColor = Color3.fromRGB(255, 242, 225),
+		TabColor = Color3.fromRGB(255, 211, 176),
+		TabBackground = ColorSequence.new(Color3.fromRGB(105, 45, 20), Color3.fromRGB(145, 62, 22)),
+		TabStroke = ColorSequence.new(Color3.fromRGB(197, 83, 31), Color3.fromRGB(255, 139, 59)),
+		AccentColor = Color3.fromRGB(255, 119, 41),
+		AccentStroke = Color3.fromRGB(255, 176, 105),
+		AccentGlow = 0.3,
+		SliderProgress = ColorSequence.new(Color3.fromRGB(218, 75, 20), Color3.fromRGB(255, 153, 55)),
+		SliderStroke = Color3.fromRGB(255, 150, 73),
+		ToggleTrack = Color3.fromRGB(93, 42, 23),
+		ToggleTrackTransparency = 0,
+		ToggleKnobOff = Color3.fromRGB(196, 137, 104),
+		ToggleKnobOffTransparency = 0,
+		DarkToggleOverlay = false,
+		DropdownHighlight = Color3.fromRGB(139, 57, 25),
+		FieldBackground = Color3.fromRGB(51, 30, 22),
+		PlaceholderColor = Color3.fromRGB(195, 151, 123),
+		NeutralButton = Color3.fromRGB(104, 49, 25),
+		NeutralButtonHover = Color3.fromRGB(143, 64, 28),
+		NeutralButtonStroke = Color3.fromRGB(203, 91, 34),
+	},
+	Diamond = {
+		WindowColor = ColorSequence.new(Color3.fromRGB(12, 22, 38), Color3.fromRGB(19, 34, 57)),
+		ShadowColor = Color3.fromRGB(3, 8, 18),
+		ContentColor = Color3.fromRGB(220, 244, 255),
+		TitlingColor = Color3.fromRGB(242, 251, 255),
+		TabColor = Color3.fromRGB(205, 239, 255),
+		TabBackground = ColorSequence.new(Color3.fromRGB(18, 65, 105), Color3.fromRGB(22, 92, 139)),
+		TabStroke = ColorSequence.new(Color3.fromRGB(33, 146, 196), Color3.fromRGB(87, 220, 255)),
+		AccentColor = Color3.fromRGB(49, 213, 255),
+		AccentStroke = Color3.fromRGB(137, 239, 255),
+		AccentGlow = 0.25,
+		SliderProgress = ColorSequence.new(Color3.fromRGB(25, 148, 220), Color3.fromRGB(75, 224, 255)),
+		SliderStroke = Color3.fromRGB(106, 219, 249),
+		ToggleTrack = Color3.fromRGB(25, 66, 99),
+		ToggleTrackTransparency = 0,
+		ToggleKnobOff = Color3.fromRGB(128, 181, 207),
+		ToggleKnobOffTransparency = 0,
+		DarkToggleOverlay = false,
+		DropdownHighlight = Color3.fromRGB(24, 104, 150),
+		FieldBackground = Color3.fromRGB(20, 42, 66),
+		PlaceholderColor = Color3.fromRGB(139, 188, 213),
+		NeutralButton = Color3.fromRGB(22, 70, 105),
+		NeutralButtonHover = Color3.fromRGB(27, 100, 145),
+		NeutralButtonStroke = Color3.fromRGB(40, 154, 198),
+	},
+	Gold = {
+		WindowColor = ColorSequence.new(Color3.fromRGB(30, 22, 8), Color3.fromRGB(53, 38, 11)),
+		ShadowColor = Color3.fromRGB(12, 8, 2),
+		ContentColor = Color3.fromRGB(255, 244, 201),
+		TitlingColor = Color3.fromRGB(255, 250, 222),
+		TabColor = Color3.fromRGB(255, 231, 153),
+		TabBackground = ColorSequence.new(Color3.fromRGB(100, 67, 10), Color3.fromRGB(145, 98, 12)),
+		TabStroke = ColorSequence.new(Color3.fromRGB(187, 127, 13), Color3.fromRGB(255, 202, 44)),
+		AccentColor = Color3.fromRGB(255, 195, 32),
+		AccentStroke = Color3.fromRGB(255, 225, 105),
+		AccentGlow = 0.25,
+		SliderProgress = ColorSequence.new(Color3.fromRGB(205, 133, 8), Color3.fromRGB(255, 210, 45)),
+		SliderStroke = Color3.fromRGB(249, 196, 37),
+		ToggleTrack = Color3.fromRGB(91, 65, 15),
+		ToggleTrackTransparency = 0,
+		ToggleKnobOff = Color3.fromRGB(193, 159, 83),
+		ToggleKnobOffTransparency = 0,
+		DarkToggleOverlay = false,
+		DropdownHighlight = Color3.fromRGB(132, 91, 10),
+		FieldBackground = Color3.fromRGB(49, 38, 16),
+		PlaceholderColor = Color3.fromRGB(190, 166, 100),
+		NeutralButton = Color3.fromRGB(99, 69, 10),
+		NeutralButtonHover = Color3.fromRGB(142, 98, 11),
+		NeutralButtonStroke = Color3.fromRGB(200, 139, 16),
+	},
+}
+
+if miscTab and type(miscTab.CreateToggle) == "function" then
+	pcall(function()
+		miscTab:CreateToggle({
+			Name = "Anti AFK",
+			Flag = "Misc_AntiAFK",
+			CurrentValue = false,
+			Callback = function(val: boolean)
+				if not App.alive then
+					return
+				end
+				App.antiAfkEnabled = val == true
+				if antiAfkConnection then
+					antiAfkConnection:Disconnect()
+					antiAfkConnection = nil
+				end
+				if App.antiAfkEnabled then
+					antiAfkConnection = localPlayer.Idled:Connect(function()
+						if App.alive and App.antiAfkEnabled then
+							pcall(function()
+								VirtualUser:CaptureController()
+								VirtualUser:ClickButton2(Vector2.new())
+							end)
+						end
+					end)
+				end
+			end,
+		})
+	end)
+end
+
+if miscTab and type(miscTab.CreateToggle) == "function" and not vfxFeaturesDisabledForThisGame then
+	pcall(function()
+		miscTab:CreateSection({ name = "Performance" })
+	end)
+	pcall(function()
+		miscTab:CreateToggle({
+			Name = "Low VFX",
+			Flag = "Misc_LowVFX",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					setLowVfxEnabled(value)
+				end
+			end,
+		})
+	end)
+	pcall(function()
+		miscTab:CreateToggle({
+			Name = "Potato Mode",
+			Flag = "Misc_PotatoMode",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					setPotatoModeEnabled(value)
+				end
+			end,
+		})
+	end)
+end
+
+if miscTab and type(miscTab.CreateDropdown) == "function" then
+	pcall(function()
+		miscTab:CreateDropdown({
+			Name = "Theme",
+			Flag = "Misc_Theme",
+			Options = THEME_OPTIONS,
+			CurrentOption = { "Rose" },
+			MultipleOptions = false,
+			Callback = function(option: any)
+				if not App.alive or not window or type(window.ChangeTheme) ~= "function" then
+					return
+				end
+				local chosen = if typeof(option) == "table" then tostring(option[1] or "Rose") else tostring(option or "Rose")
+				local customTheme = CUSTOM_THEMES[chosen]
+				pcall(function()
+					window:ChangeTheme(customTheme or string.lower(chosen))
+				end)
+			end,
+		})
+	end)
+end
+
+if miscTab and type(miscTab.CreateButton) == "function" then
+	pcall(function()
+		miscTab:CreateButton({
+			Name = "Killswitch (Destroy All)",
+			Callback = function()
+				killEverything()
+			end,
+		})
+	end)
+end
+
+-- Background Loops & Heartbeat Pet Position Sync
+local collectionLoop = task.spawn(function()
+	while App.alive do
+		task.wait(PICKUP_INTERVAL)
+		if not App.alive then
+			continue
+		end
+		if not (App.instantPickupEnabled or App.autoCollectOrbsEnabled or App.autoCollectLootbagsEnabled) then
+			stopOrbStickTracking(true)
+			restoreLootbagCollisions()
+			continue
+		end
+
+		local itemsFolder = getItemsFolder()
+		local targetCFrame = getPlayerCFrame()
+		if not itemsFolder or not targetCFrame then
+			continue
+		end
+
+		if App.instantPickupEnabled or App.autoCollectOrbsEnabled then
+			pullSubfolder(itemsFolder, "Orbs", targetCFrame)
+		end
+		if App.instantPickupEnabled or App.autoCollectLootbagsEnabled then
+			pullSubfolder(itemsFolder, "Lootbags", targetCFrame)
+		end
+	end
+end)
+
+local coinLoop = task.spawn(function()
+	while App.alive do
+		task.wait(COIN_INTERVAL)
+		if not App.alive or not (App.autofarmEnabled or App.diamondFarmEnabled or App.autoClaimRewardsEnabled) then
+			continue
+		end
+
+		local itemsFolder = getItemsFolder()
+		if not itemsFolder then
+			continue
+		end
+
+		if App.autoClaimRewardsEnabled then
+			diamondTargetCoin = nil
+			latestTargetCoin = nil
+			table.clear(queuedCoins)
+
+			local rankReady = isWorldRewardAvailable("Rank Rewards")
+			local vipReady = isWorldRewardAvailable("VIP Rewards")
+			if rankReady or vipReady then
+				local teleportsFolder = getMapTeleportsFolder()
+				local shopTeleport = teleportsFolder and teleportsFolder:FindFirstChild("Shop")
+				local shopPosition = shopTeleport and getInstancePosition(shopTeleport)
+				if shopPosition then
+					local shopSpot = shopPosition + Vector3.new(0, 3, 0)
+					teleportCharacterTo(shopSpot)
+					task.wait(0.5)
+
+					if App.alive and App.autoClaimRewardsEnabled
+						and rankReady and isWorldRewardAvailable("Rank Rewards")
+					then
+						teleportCharacterTo(Vector3.new(251, 100, 119))
+						task.wait(2)
+					end
+					if App.alive and App.autoClaimRewardsEnabled
+						and vipReady and isWorldRewardAvailable("VIP Rewards")
+					then
+						teleportCharacterTo(Vector3.new(-38, 97, 469))
+						task.wait(3)
+					end
+
+					if App.alive then
+						teleportCharacterTo(shopSpot)
+						task.wait(1)
+					end
+				end
+			end
+			continue
+		end
+
+		if App.diamondFarmEnabled then
+			local diamond = getNearestDiamondCoin(itemsFolder)
+			if diamond then
+				local diamondPos = getInstancePosition(diamond)
+				if diamondPos and diamond ~= diamondTargetCoin then
+					teleportCharacterTo(diamondPos + Vector3.new(0, 4, 0))
+				end
+				diamondTargetCoin = diamond
+				latestTargetCoin = diamond
+				queuedCoins = { diamond }
+				positionPetsForTargets(queuedCoins, diamond, itemsFolder)
+				trySelectCoin(diamond, getEquippedPetIds(itemsFolder))
+			else
+				diamondTargetCoin = nil
+				latestTargetCoin = nil
+				table.clear(queuedCoins)
+			end
+			continue
+		end
+
+		if not App.autofarmEnabled then
+			continue
+		end
+
+		local targets = collectFilteredCoins(itemsFolder)
+		queuedCoins = targets
+
+		if isCoinStillValid(latestTargetCoin) then
+			local stillInTargets = false
+			for _, candidate in ipairs(targets) do
+				if candidate == latestTargetCoin then
+					stillInTargets = true
+					break
+				end
+			end
+			if not stillInTargets then
+				latestTargetCoin = nil
+			end
+		else
+			latestTargetCoin = nil
+		end
+
+		if not latestTargetCoin and #targets > 0 then
+			latestTargetCoin = targets[1]
+		end
+
+		local equippedPetIds = getEquippedPetIds(itemsFolder)
+		local newlyAssignedPetTargets: { [string]: Instance } = {}
+		if App.farmingMode == "Single" then
+			newlyAssignedPetTargets = syncSinglePetTargets(equippedPetIds, targets, itemsFolder)
+		else
+			table.clear(singlePetTargets)
+			table.clear(singlePetInstanceTargets)
+		end
+		positionPetsForTargets(targets, latestTargetCoin, itemsFolder)
+
+		if App.farmingMode == "Single" then
+			local petIdsByCoin: { [Instance]: { string } } = {}
+			for _, petId in ipairs(equippedPetIds) do
+				local coin = newlyAssignedPetTargets[petId]
+				if coin then
+					local assignedPetIds = petIdsByCoin[coin]
+					if not assignedPetIds then
+						assignedPetIds = {}
+						petIdsByCoin[coin] = assignedPetIds
+					end
+					table.insert(assignedPetIds, petId)
+				end
+			end
+			for _, coin in ipairs(targets) do
+				local assignedPetIds = petIdsByCoin[coin]
+				if assignedPetIds then
+					trySelectCoin(coin, assignedPetIds)
+				end
+			end
+		elseif latestTargetCoin then
+			trySelectCoin(latestTargetCoin, equippedPetIds)
+		end
+	end
+end)
+
+local petHeartbeatConn = RunService.Heartbeat:Connect(function()
+	if not App.alive or not App.petInfiniteSpeedEnabled or App.autoClaimRewardsEnabled then
+		return
+	end
+
+	local now = os.clock()
+	if now - lastPetPositionAt < PET_POSITION_INTERVAL then
+		return
+	end
+	lastPetPositionAt = now
+
+	local itemsFolder = getItemsFolder()
+	local farmActive = App.autofarmEnabled or App.diamondFarmEnabled
+	if farmActive and App.farmingMode == "Single" then
+		if #queuedCoins > 0 then
+			positionPetsSingle(queuedCoins, itemsFolder)
+		end
+		return
+	end
+
+	if latestTargetCoin and isCoinStillValid(latestTargetCoin) then
+		local destPos = getCoinTargetPosition(latestTargetCoin)
+		if destPos then
+			positionPetsBulk(destPos, itemsFolder)
+		end
+	else
+		latestTargetCoin = nil
+		if not farmActive and itemsFolder then
+			local nearbyCoins = collectFilteredCoins(itemsFolder)
+			local target = nearbyCoins[1]
+			if target then
+				latestTargetCoin = target
+				trySelectCoin(target, getEquippedPetIds(itemsFolder))
+				local destPos = getCoinTargetPosition(target)
+				if destPos then
+					positionPetsBulk(destPos, itemsFolder)
+				end
+			end
+		end
+	end
+end)
+
+local zoneScanLoop = task.spawn(function()
+	while App.alive do
+		task.wait(ZONE_SCAN_INTERVAL)
+		if not App.alive then
+			continue
+		end
+
+		local updated = scanZonesFromMap()
+		if not areStringListsEqual(currentZoneOptions, updated) then
+			currentZoneOptions = updated
+			if zoneDropdown then
+				pcall(function()
+					if type(zoneDropdown.Refresh) == "function" then
+						zoneDropdown:Refresh(updated, true)
+					elseif type(zoneDropdown.Set) == "function" then
+						zoneDropdown:Set(updated)
+					end
+				end)
+			end
+		end
+	end
+end)
+
+local speedKeepAliveLoop = task.spawn(function()
+	while App.alive do
+		task.wait(0.25)
+		if not App.alive or not App.moveSpeedEnabled then
+			continue
+		end
+		local hum = getHumanoid()
+		if hum and hum.WalkSpeed ~= App.targetWalkSpeed then
+			hum.WalkSpeed = App.targetWalkSpeed
+		end
+	end
+end)
+
+local autoTripleCoinsLoop = task.spawn(function()
+	runAutoBoostLoop("Triple Coins", function()
+		return App.autoTripleCoinsEnabled
+	end)
+end)
+
+local autoTripleDamageLoop = task.spawn(function()
+	runAutoBoostLoop("Triple Damage", function()
+		return App.autoTripleDamageEnabled
+	end)
+end)
+
+local autoHatchLoop = task.spawn(function()
+	local alternateHatchesInFlight = 0
+	while App.alive do
+		if not App.autoHatchEnabled and not App.proximityHatchEnabled then
+			task.wait(0.05)
+			continue
+		end
+
+		if isTargetFastHatchGame() then
+			local targetEggId: string? = nil
+			if App.proximityHatchEnabled then
+				targetEggId = getClosestNearbyEggId(App.enableGoldenEggs)
+			end
+			if not targetEggId and App.autoHatchEnabled then
+				targetEggId = resolveAutoHatchEggId() or resolveZoneEggId(App.fastHatchZone)
+			end
+			if targetEggId then
+				requestHatch(targetEggId)
+			end
+			task.wait(math.max(0.01, tonumber(App.fastHatchDelay) or 0.12))
+			continue
+		end
+
+		local targetEggId: string? = nil
+		local proximityOnlyVersion = isAlternateThingsVersion()
+		if App.proximityHatchEnabled or (proximityOnlyVersion and App.autoHatchEnabled) then
+			targetEggId = getClosestNearbyEggId(App.enableGoldenEggs)
+		end
+		if not targetEggId and App.autoHatchEnabled and not proximityOnlyVersion then
+			targetEggId = resolveAutoHatchEggId()
+		end
+
+		if targetEggId and proximityOnlyVersion then
+			local hatchRemote = getBuyEggRemote()
+			if hatchRemote and alternateHatchesInFlight < 4 then
+				local eggId = targetEggId
+				alternateHatchesInFlight += 1
+				task.spawn(function()
+					local idArg, arg2, arg3 = getFastHatchArgs(eggId)
+					local ok, result = pcall(hatchRemote.InvokeServer, hatchRemote, idArg, arg2, arg3)
+					alternateHatchesInFlight -= 1
+					if not ok and App.alive and os.clock() - lastHatchWarningAt >= 3 then
+						lastHatchWarningAt = os.clock()
+						warn("Auto hatch request failed:", eggId, result)
+					end
+				end)
+			end
+			task.wait(App.hatchCooldown)
+		elseif targetEggId then
+			requestHatch(targetEggId)
+			task.wait(App.hatchCooldown)
+		else
+			task.wait(0.05)
+		end
+	end
+end)
+
+local autoClaimPlaytimeLoop = task.spawn(function()
+	local lastClaimAttempt: { [number]: number } = {}
+	while App.alive do
+		if App.autoClaimPlaytimeEnabled then
+			local readyGifts = getReadyPlaytimeGiftIndices()
+			local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+			local freeGiftsGui = playerGui and playerGui:FindFirstChild("FreeGifts")
+			local frame = freeGiftsGui and freeGiftsGui:FindFirstChild("Frame")
+			local container = frame and frame:FindFirstChild("Container")
+			local giftsFolder = container and container:FindFirstChild("Gifts")
+
+			for _, giftIndex in ipairs(readyGifts) do
+				if not App.alive or not App.autoClaimPlaytimeEnabled then
+					break
+				end
+				local now = os.clock()
+				local lastAttempt = lastClaimAttempt[giftIndex]
+				if not lastAttempt or now - lastAttempt >= 5 then
+					lastClaimAttempt[giftIndex] = now
+					local giftButton = giftsFolder and giftsFolder:FindFirstChild("Gift" .. tostring(giftIndex))
+					if giftButton and giftButton:IsA("GuiButton") and type(firesignal) == "function" then
+						local ok, result = pcall(firesignal, giftButton.Activated)
+						if not ok then
+							warn("Auto playtime gift claim failed:", giftIndex, result)
+						end
+					else
+						warn("Auto playtime gift button unavailable:", giftIndex)
+					end
+				end
+			end
+			task.wait(1)
+		else
+			task.wait(0.25)
+		end
+	end
+end)
+
+local STAT_CURRENCIES = {
+	{ name = "Gingerbread", keys = { gingerbread = true } },
+	{ name = "Coins", keys = { coins = true, coin = true } },
+	{ name = "Fantasy Coins", keys = { fantasycoins = true } },
+	{ name = "Tech Coins", keys = { techcoins = true } },
+	{ name = "Rainbow Coins", keys = { rainbowcoins = true } },
+	{ name = "Gems", keys = { gems = true, diamonds = true } },
+}
+
+local function readCurrencyAmounts(): { [string]: number }
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	local main = playerGui and playerGui:FindFirstChild("Main")
+	local right = main and main:FindFirstChild("Right")
+	if not right then return {} end
+
+	local amounts: { [string]: number } = {}
+	local uiCurrencies = {
+		{ uiName = "Gingerbread", statName = "Gingerbread" },
+		{ uiName = "Coins", statName = "Coins" },
+		{ uiName = "Fantasy Coins", statName = "Fantasy Coins" },
+		{ uiName = "Tech Coins", statName = "Tech Coins" },
+		{ uiName = "Rainbow Coins", statName = "Rainbow Coins" },
+		{ uiName = "Diamonds", statName = "Gems" },
+	}
+	for _, currency in ipairs(uiCurrencies) do
+		local container = right:FindFirstChild(currency.uiName)
+		local amountLabel = container and container:FindFirstChild("Amount")
+		if amountLabel and amountLabel:IsA("TextLabel") then
+			local raw = string.gsub(amountLabel.Text, ",", "")
+			local numberText, suffix = string.match(raw, "^([%d%.]+)([%a]?)$")
+			local amount = tonumber(numberText)
+			if amount then
+				local multiplier = ({ k = 1e3, m = 1e6, b = 1e9, t = 1e12, q = 1e15 })[string.lower(suffix or "")] or 1
+				amounts[currency.statName] = amount * multiplier
+			end
+		end
+	end
+	return amounts
+end
+
+local function formatStatNumber(value: number): string
+	local formatted = tostring(math.floor(value + 0.5))
+	while true do
+		local replaced, count = string.gsub(formatted, "^(%-?%d+)(%d%d%d)", "%1,%2")
+		formatted = replaced
+		if count == 0 then break end
+	end
+	return formatted
+end
+
+local statPrevious: { [string]: number } = {}
+local statHistory: { [string]: { { time: number, gained: number } } } = {}
+local statsLoop = task.spawn(function()
+	while App.alive do
+		local now = os.clock()
+		local amounts = readCurrencyAmounts()
+		for _, currency in ipairs(STAT_CURRENCIES) do
+			local amount = amounts[currency.name]
+			if amount ~= nil then
+				local previous = statPrevious[currency.name]
+				if previous ~= nil and amount > previous then
+					local history = statHistory[currency.name] or {}
+					statHistory[currency.name] = history
+					table.insert(history, { time = now, gained = amount - previous })
+				end
+				statPrevious[currency.name] = amount
+				local history = statHistory[currency.name] or {}
+				local gained, oldest = 0, now
+				for i = #history, 1, -1 do
+					local sample = history[i]
+					if now - sample.time > 60 then table.remove(history, i)
+					else gained += sample.gained; oldest = math.min(oldest, sample.time) end
+				end
+				local elapsed = math.max(1, math.min(60, now - oldest + 2))
+				local stat = statsControls[currency.name]
+				if stat and type(stat.Set) == "function" then
+					pcall(function() stat:Set(formatStatNumber(gained * 60 / elapsed) .. " / min") end)
+				end
+			end
+		end
+		task.wait(2)
+	end
+end)
+
+local characterAddedConn = localPlayer.CharacterAdded:Connect(function()
+	task.wait(0.25)
+	if not App.alive then
+		return
+	end
+	if App.moveSpeedEnabled then
+		local hum = getHumanoid()
+		if hum then
+			hum.WalkSpeed = App.targetWalkSpeed
+		end
+	end
+end)
+
+App.onCleanup(function()
+	if antiAfkConnection then
+		pcall(function()
+			antiAfkConnection:Disconnect()
+		end)
+		antiAfkConnection = nil
+	end
+	pcall(function()
+		characterAddedConn:Disconnect()
+	end)
+	pcall(function()
+		petHeartbeatConn:Disconnect()
+	end)
+	pcall(task.cancel, collectionLoop)
+	pcall(task.cancel, coinLoop)
+	pcall(task.cancel, zoneScanLoop)
+	pcall(task.cancel, speedKeepAliveLoop)
+	pcall(task.cancel, autoTripleCoinsLoop)
+	pcall(task.cancel, autoTripleDamageLoop)
+	pcall(task.cancel, autoClaimPlaytimeLoop)
+	pcall(task.cancel, autoHatchLoop)
+	pcall(task.cancel, statsLoop)
+
+	local hum = getHumanoid()
+	if hum then
+		hum.WalkSpeed = DEFAULT_WALK_SPEED
+	end
+
+	table.clear(partCache)
+	table.clear(selectedCooldowns)
+	table.clear(joinCooldowns)
+	table.clear(App.targetTypes)
+	table.clear(queuedCoins)
+	table.clear(singlePetTargets)
+	table.clear(singlePetInstanceTargets)
+	latestTargetCoin = nil
+	diamondTargetCoin = nil
+end)

@@ -231,6 +231,7 @@ local App = {
 	antiAfkEnabled = false,
 	diamondFarmEnabled = false,
 	autoClaimRewardsEnabled = false,
+	autoGoldPetsEnabled = false,
 	autoTripleCoinsEnabled = false,
 	autoTripleDamageEnabled = false,
 	targetWalkSpeed = 32,
@@ -2637,6 +2638,24 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 	end
 end
 
+if petsTab and type(petsTab.CreateToggle) == "function" then
+	pcall(function()
+		petsTab:CreateSection("Golden Machine")
+	end)
+	pcall(function()
+		petsTab:CreateToggle({
+			Name = "Auto Gold Pets",
+			Flag = "Pets_AutoGoldPets",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					App.autoGoldPetsEnabled = value == true
+				end
+			end,
+		})
+	end)
+end
+
 local currentZoneOptions = scanZonesFromMap()
 local zoneDropdown: any = nil
 
@@ -3583,6 +3602,72 @@ local autoHatchLoop = task.spawn(function()
 	end
 end)
 
+local function fireGuiButton(button: any): boolean
+	if not button then
+		return false
+	end
+	if type(firesignal) == "function" then
+		return pcall(function()
+			firesignal(button.Activated)
+		end)
+	end
+	if type(button.Activate) == "function" then
+		return pcall(function()
+			button:Activate()
+		end)
+	end
+	return false
+end
+
+local function repeatGoldenMachine(machineName: string): boolean
+	local lib = getLibrary()
+	local machineGui = lib and lib.GUI and lib.GUI[machineName]
+	local repeatButton = machineGui and machineGui.Side and machineGui.Side.Repeat
+	if not repeatButton or not repeatButton.Visible then
+		return false
+	end
+	if not fireGuiButton(repeatButton) then
+		return false
+	end
+	task.wait(0.15)
+
+	local okButton = machineGui.Side and machineGui.Side.Ok
+	if okButton and okButton.Visible then
+		fireGuiButton(okButton)
+		task.wait(0.15)
+	end
+
+	local deadline = os.clock() + 5
+	while os.clock() < deadline do
+		task.wait(0.1)
+		local messageGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+			and localPlayer.PlayerGui:FindFirstChild("Message")
+		local messageFrame = messageGui and messageGui:FindFirstChild("Frame")
+		local yesButton = messageFrame and messageFrame:FindFirstChild("Yes")
+		local okButton = messageFrame and messageFrame:FindFirstChild("Ok")
+		if messageGui and messageGui.Enabled then
+			if yesButton and yesButton.Visible then
+				fireGuiButton(yesButton)
+			elseif okButton and okButton.Visible then
+				fireGuiButton(okButton)
+			end
+		end
+	end
+	return true
+end
+
+local autoGoldPetsLoop = task.spawn(function()
+	while App.alive do
+		task.wait(0.5)
+		if not App.alive or not App.autoGoldPetsEnabled then
+			continue
+		end
+		if repeatGoldenMachine("Golden") then
+			task.wait(1)
+		end
+	end
+end)
+
 local autoClaimPlaytimeLoop = task.spawn(function()
 	local lastClaimAttempt: { [number]: number } = {}
 	while App.alive do
@@ -3739,6 +3824,7 @@ App.onCleanup(function()
 	pcall(task.cancel, autoTripleDamageLoop)
 	pcall(task.cancel, autoClaimPlaytimeLoop)
 	pcall(task.cancel, autoHatchLoop)
+	pcall(task.cancel, autoGoldPetsLoop)
 	pcall(task.cancel, statsLoop)
 
 	local hum = getHumanoid()

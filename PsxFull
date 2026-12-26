@@ -916,7 +916,7 @@ local function setPetPosition(pet: Instance, targetPos: Vector3)
 end
 
 local orbStickRecords: { [Instance]: any } = {}
-local lootbagCollisionRecords: { [Instance]: { { part: BasePart, canCollide: boolean } } } = setmetatable({}, { __mode = "k" }) :: any
+local lootbagCollisionRecords: { [Instance]: { { part: BasePart, canCollide: boolean, massless: boolean } } } = setmetatable({}, { __mode = "k" }) :: any
 local trackedOrbFolder: Instance? = nil
 local orbChildAddedConn: RBXScriptConnection? = nil
 local orbChildRemovedConn: RBXScriptConnection? = nil
@@ -1049,10 +1049,11 @@ local function disableLootbagCollision(item: Instance)
 			end
 		end
 	end
-	local records: { { part: BasePart, canCollide: boolean } } = {}
+	local records: { { part: BasePart, canCollide: boolean, massless: boolean } } = {}
 	for _, part in ipairs(parts) do
-		table.insert(records, { part = part, canCollide = part.CanCollide })
+		table.insert(records, { part = part, canCollide = part.CanCollide, massless = part.Massless })
 		part.CanCollide = false
+		part.Massless = true
 	end
 	lootbagCollisionRecords[item] = records
 end
@@ -1063,6 +1064,7 @@ local function restoreLootbagCollisions()
 			if record.part.Parent then
 				pcall(function()
 					record.part.CanCollide = record.canCollide
+					record.part.Massless = record.massless
 				end)
 			end
 		end
@@ -1615,13 +1617,13 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 			local lib = getLibrary()
 			local network = lib and lib.Network
 			local signal = lib and lib.Signal
-			task.spawn(function()
-				if network and type(network.Invoke) == "function" then
-					pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
-				elseif signal and type(signal.Fire) == "function" then
-					pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
-				end
-			end)
+			-- Serialize Join Coin calls. Spawning each request lets later pets
+			-- overtake earlier requests and creates ghost assignments.
+			if network and type(network.Invoke) == "function" then
+				pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
+			elseif signal and type(signal.Fire) == "function" then
+				pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
+			end
 			joinCooldowns[request.key] = os.clock()
 			joinPending[request.key] = nil
 			if #joinQueue > 0 and JOIN_COOLDOWN > 0 then

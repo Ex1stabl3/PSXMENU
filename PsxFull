@@ -1,3 +1,4 @@
+-- if you skid this you are a chud faggot
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
@@ -2114,8 +2115,14 @@ local function getPetInstanceUid(pet: Instance): string?
 	return nil
 end
 
-local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, itemsFolder: Instance?): { [string]: Instance }
+local function syncSinglePetTargets(
+	petIds: { string },
+	coins: { Instance },
+	itemsFolder: Instance?,
+	avoidTakenCoins: boolean?
+): { [string]: Instance }
 	local newlyAssigned: { [string]: Instance } = {}
+	local takenCoins: { [Instance]: boolean } = {}
 	local pets = findPetInstances(itemsFolder)
 	local petsByUid: { [string]: Instance } = {}
 	for _, pet in ipairs(pets) do
@@ -2139,11 +2146,24 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 		if petPos then
 			for _, coin in ipairs(coins) do
 				local coinPos = getInstancePosition(coin)
-				if coinPos then
+				if coinPos and (avoidTakenCoins ~= true or not takenCoins[coin]) then
 					local distance = (coinPos - petPos).Magnitude
 					if distance <= COIN_SCAN_HALF_EXTENT and distance < closestDistance then
 						closestDistance = distance
 						closestCoin = coin
+					end
+				end
+			end
+			-- If every coin is already assigned, reuse the nearest one.
+			if not closestCoin and avoidTakenCoins == true then
+				for _, coin in ipairs(coins) do
+					local coinPos = getInstancePosition(coin)
+					if coinPos then
+						local distance = (coinPos - petPos).Magnitude
+						if distance <= COIN_SCAN_HALF_EXTENT and distance < closestDistance then
+							closestDistance = distance
+							closestCoin = coin
+						end
 					end
 				end
 			end
@@ -2152,6 +2172,7 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 		if closestCoin then
 			singlePetTargets[petId] = closestCoin
 			newlyAssigned[petId] = closestCoin
+			takenCoins[closestCoin] = true
 		end
 	end
 
@@ -3411,7 +3432,7 @@ local coinLoop = task.spawn(function()
 		end
 
 		local equippedPetIds = getEquippedPetIds(itemsFolder)
-		syncSinglePetTargets(equippedPetIds, targets, itemsFolder)
+		syncSinglePetTargets(equippedPetIds, targets, itemsFolder, App.farmingMode == "Single")
 		positionPetsForTargets(targets, latestTargetCoin, itemsFolder)
 
 		local petIdsByCoin: { [Instance]: { string } } = {}

@@ -1,3 +1,4 @@
+-- what the fuck save me hable bubu
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
@@ -93,10 +94,10 @@ Rayfield = rayfieldResult
 
 -- Timing & configuration constants
 local MIN_COIN_HEALTH = 0
-local COIN_INTERVAL = 0.05
+local COIN_INTERVAL = 0
 local PICKUP_INTERVAL = 0.2
 local ZONE_SCAN_INTERVAL = 1.5
-local SELECT_COOLDOWN = 0.01
+local SELECT_COOLDOWN = 0
 local JOIN_COOLDOWN = 0
 local PET_POSITION_INTERVAL = 0.15
 local ZONE_BOUNDS_MARGIN = 18
@@ -393,6 +394,7 @@ local cachedBuyEggRemote: RemoteFunction? = nil
 local antiAfkConnection: RBXScriptConnection? = nil
 local lastHatchWarningAt = 0
 local lastPetPositionAt = 0
+local lastPetSendRescanAt = 0
 
 local validCoinTypeSet: { [string]: boolean } = {}
 for _, name in ipairs(COIN_TYPE_NAMES) do
@@ -1551,7 +1553,6 @@ local function getEquippedPetIds(itemsFolder: Instance?): { string }
 	end
 	local lib = getLibrary()
 	local petCmds = lib and lib.PetCmds
-
 	if petCmds and type(petCmds.GetEquipped) == "function" then
 		local ok, equipped = pcall(petCmds.GetEquipped)
 		if ok and type(equipped) == "table" then
@@ -1570,7 +1571,7 @@ local function getEquippedPetIds(itemsFolder: Instance?): { string }
 		end
 	end
 
-	if itemsFolder then
+	if #ids == 0 and itemsFolder then
 		local petsFolder = itemsFolder:FindFirstChild("Pets")
 		if petsFolder then
 			for _, child in ipairs(petsFolder:GetChildren()) do
@@ -1597,7 +1598,7 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 	local key = tostring(coinId)
 	local now = os.clock()
 	local lastJoin = joinCooldowns[key]
-	if joinPending[key] or (lastJoin and (now - lastJoin) < JOIN_COOLDOWN) then
+	if lastJoin and (now - lastJoin) < JOIN_COOLDOWN then
 		return false
 	end
 
@@ -2832,7 +2833,7 @@ if farmTab and type(farmTab.CreateToggle) == "function" then
 			Callback = function(val: boolean)
 				if App.alive then
 					App.autofarmAntiKickEnabled = val == true
-					App.autofarmSendDelay = if val == true then 0.05 else 0
+					App.autofarmSendDelay = if val == true then 0.01 else 0
 				end
 			end,
 		})
@@ -3430,7 +3431,8 @@ local coinLoop = task.spawn(function()
 		end
 
 		local equippedPetIds = getEquippedPetIds(itemsFolder)
-		if App.farmingMode == "Single" then
+		if App.farmingMode == "Single" and (os.clock() - lastPetSendRescanAt) >= 0.1 then
+			lastPetSendRescanAt = os.clock()
 			syncSinglePetTargets(equippedPetIds, targets, itemsFolder)
 		else
 			table.clear(singlePetTargets)
@@ -3468,14 +3470,14 @@ local coinLoop = task.spawn(function()
 			for _, coin in ipairs(targets) do
 				local assignedPetIds = petIdsByCoin[coin]
 				if assignedPetIds and #assignedPetIds > 0 then
-					local queued = trySelectCoin(coin, assignedPetIds)
-					if queued then
-						for _, petId in ipairs(assignedPetIds) do
+					for _, petId in ipairs(assignedPetIds) do
+						local queued = trySelectCoin(coin, { petId })
+						if queued then
 							lastSentPetTargets[petId] = coin
 						end
-					end
-					if App.autofarmSendDelay > 0 then
-						task.wait(App.autofarmSendDelay)
+						if App.autofarmSendDelay > 0 then
+							task.wait(App.autofarmSendDelay)
+						end
 					end
 				end
 			end

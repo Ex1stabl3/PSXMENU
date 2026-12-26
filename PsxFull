@@ -1,3 +1,4 @@
+-- please dont skid
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
@@ -232,6 +233,7 @@ local App = {
 	diamondFarmEnabled = false,
 	autoClaimRewardsEnabled = false,
 	autoGoldPetsEnabled = false,
+	autoRainbowPetsEnabled = false,
 	autoTripleCoinsEnabled = false,
 	autoTripleDamageEnabled = false,
 	targetWalkSpeed = 32,
@@ -2654,6 +2656,18 @@ if petsTab and type(petsTab.CreateToggle) == "function" then
 			end,
 		})
 	end)
+	pcall(function()
+		petsTab:CreateToggle({
+			Name = "Auto Rainbow Pets",
+			Flag = "Pets_AutoRainbowPets",
+			CurrentValue = false,
+			Callback = function(value: boolean)
+				if App.alive then
+					App.autoRainbowPetsEnabled = value == true
+				end
+			end,
+		})
+	end)
 end
 
 local currentZoneOptions = scanZonesFromMap()
@@ -3650,6 +3664,10 @@ local function repeatGoldenMachine(machineName: string): boolean
 				fireGuiButton(yesButton)
 			elseif okButton and okButton.Visible then
 				fireGuiButton(okButton)
+				task.wait(0.2)
+				if not okButton.Visible then
+					break
+				end
 			end
 		end
 	end
@@ -3658,13 +3676,21 @@ end
 
 local autoGoldPetsLoop = task.spawn(function()
 	while App.alive do
-		task.wait(0.5)
+		task.wait(0.1)
 		if not App.alive or not App.autoGoldPetsEnabled then
 			continue
 		end
-		if repeatGoldenMachine("Golden") then
-			task.wait(1)
+		repeatGoldenMachine("Golden")
+	end
+end)
+
+local autoRainbowPetsLoop = task.spawn(function()
+	while App.alive do
+		task.wait(0.1)
+		if not App.alive or not App.autoRainbowPetsEnabled then
+			continue
 		end
+		repeatGoldenMachine("Rainbow")
 	end
 end)
 
@@ -3825,6 +3851,7 @@ App.onCleanup(function()
 	pcall(task.cancel, autoClaimPlaytimeLoop)
 	pcall(task.cancel, autoHatchLoop)
 	pcall(task.cancel, autoGoldPetsLoop)
+	pcall(task.cancel, autoRainbowPetsLoop)
 	pcall(task.cancel, statsLoop)
 
 	local hum = getHumanoid()

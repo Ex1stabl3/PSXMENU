@@ -1,4 +1,4 @@
--- please dont skid
+-- DO not skid
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
@@ -215,6 +215,7 @@ local App = {
 	autofarmEnabled = false,
 	petInfiniteSpeedEnabled = false,
 	autoClaimPlaytimeEnabled = false,
+	autofarmSendDelay = 0.1,
 	autoHatchEnabled = false,
 	proximityHatchEnabled = false,
 	eggHiderEnabled = false,
@@ -381,6 +382,7 @@ local joinPending: { [string]: boolean } = {}
 local joinQueue: { { coinId: any, key: string, petIds: { string } } } = {}
 local joinQueueRunning = false
 local latestTargetCoin: Instance? = nil
+local lastBulkTargetSentCoin: Instance? = nil
 local diamondTargetCoin: Instance? = nil
 local queuedCoins: { Instance } = {}
 local singlePetTargets: { [string]: Instance } = {}
@@ -2768,6 +2770,7 @@ if farmTab and type(farmTab.CreateToggle) == "function" then
 					App.autofarmEnabled = val == true
 					if not App.autofarmEnabled then
 						latestTargetCoin = nil
+						lastBulkTargetSentCoin = nil
 						table.clear(queuedCoins)
 						table.clear(singlePetTargets)
 						table.clear(singlePetInstanceTargets)
@@ -2804,13 +2807,15 @@ if farmTab and type(farmTab.CreateToggle) == "function" then
 	end)
 
 	pcall(function()
-		farmTab:CreateToggle({
-			Name = "AutoClaim Playtime",
-			Flag = "Farm_AutoClaimPlaytime",
-			CurrentValue = false,
-			Callback = function(val: boolean)
+		farmTab:CreateSlider({
+			Name = "Autofarm Send Delay",
+			Flag = "Farm_AutofarmSendDelay",
+			Range = { 0, 0.5 },
+			Increment = 0.01,
+			CurrentValue = App.autofarmSendDelay,
+			Callback = function(value: number)
 				if App.alive then
-					App.autoClaimPlaytimeEnabled = val == true
+					App.autofarmSendDelay = math.clamp(value, 0, 0.5)
 				end
 			end,
 		})
@@ -3431,10 +3436,23 @@ local coinLoop = task.spawn(function()
 			for _, coin in ipairs(targets) do
 				local assignedPetIds = petIdsByCoin[coin]
 				if assignedPetIds then
-					trySelectCoin(coin, assignedPetIds)
+					for _, petId in ipairs(assignedPetIds) do
+						trySelectCoin(coin, { petId })
+						if App.autofarmSendDelay > 0 then
+							task.wait(App.autofarmSendDelay)
+						end
+					end
 				end
 			end
 		elseif latestTargetCoin then
+			if lastBulkTargetSentCoin and latestTargetCoin ~= lastBulkTargetSentCoin then
+				if App.autofarmSendDelay > 0 then
+					task.wait(App.autofarmSendDelay)
+				end
+				lastBulkTargetSentCoin = latestTargetCoin
+			elseif not lastBulkTargetSentCoin then
+				lastBulkTargetSentCoin = latestTargetCoin
+			end
 			trySelectCoin(latestTargetCoin, equippedPetIds)
 		end
 	end
@@ -3867,5 +3885,6 @@ App.onCleanup(function()
 	table.clear(singlePetTargets)
 	table.clear(singlePetInstanceTargets)
 	latestTargetCoin = nil
+	lastBulkTargetSentCoin = nil
 	diamondTargetCoin = nil
 end)

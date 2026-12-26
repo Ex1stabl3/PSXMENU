@@ -3,9 +3,39 @@ local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
-local TeleportService = game:GetService("TeleportService")
 local VirtualUser = game:GetService("VirtualUser")
 local localPlayer = Players.LocalPlayer
+
+if game.GameId == 7234649303 then
+	local playerScripts = localPlayer:FindFirstChildOfClass("PlayerScripts")
+		or localPlayer:FindFirstChild("PlayerScripts")
+	if playerScripts then
+		local idleTracking = playerScripts:FindFirstChild("Idle Tracking")
+		if idleTracking then
+			pcall(function()
+				idleTracking:Destroy()
+			end)
+		end
+		local idleTrackingConnection: RBXScriptConnection?
+		idleTrackingConnection = playerScripts.ChildAdded:Connect(function(child)
+			if child.Name == "Idle Tracking" then
+				pcall(function()
+					child:Destroy()
+				end)
+				if idleTrackingConnection then
+					idleTrackingConnection:Disconnect()
+					idleTrackingConnection = nil
+				end
+			end
+		end)
+		task.delay(5, function()
+			if idleTrackingConnection then
+				idleTrackingConnection:Disconnect()
+				idleTrackingConnection = nil
+			end
+		end)
+	end
+end
 
 local Rayfield
 local function showStartupError(message)
@@ -198,7 +228,6 @@ local App = {
 	moveSpeedEnabled = false,
 	motionBlurEnabled = false,
 	motionBlurStrength = 12,
-	antiAutoRejoinEnabled = false,
 	antiAfkEnabled = false,
 	diamondFarmEnabled = false,
 	autoClaimRewardsEnabled = false,
@@ -250,41 +279,6 @@ local function setMotionBlurEnabled(enabled: boolean)
 			motionBlurEffect = nil
 		end
 	end
-end
-
-local function queueEnvixHubReexecute(savedPosition: Vector3?)
-	local queueFunction = rawget(getgenv and getgenv() or _G, "queue_on_teleport")
-		or (type(syn) == "table" and syn.queue_on_teleport)
-	if type(queueFunction) ~= "function" then
-		return false
-	end
-	local positionSource = "nil"
-	if savedPosition then
-		positionSource = string.format(
-			"Vector3.new(%.6f, %.6f, %.6f)",
-			savedPosition.X,
-			savedPosition.Y,
-			savedPosition.Z
-		)
-	end
-	local queuedSource = string.format([[
-local __envixSavedPosition = %s
-task.spawn(function()
-	if not __envixSavedPosition then return end
-	if not game:IsLoaded() then game.Loaded:Wait() end
-	local __envixPlayer = game:GetService("Players").LocalPlayer
-	local __envixCharacter = __envixPlayer.Character or __envixPlayer.CharacterAdded:Wait()
-	local __envixRoot = __envixCharacter:WaitForChild("HumanoidRootPart", 30)
-	if __envixRoot then
-		task.wait(20)
-		if __envixRoot.Parent then
-			__envixRoot.CFrame = CFrame.new(__envixSavedPosition) * (__envixRoot.CFrame - __envixRoot.Position)
-		end
-	end
-end)
-loadstring(game:HttpGet("https://raw.githubusercontent.com/Ex1stabl3/PSXMENU/refs/heads/main/PsxFull"))()
-]], positionSource)
-	return pcall(queueFunction, queuedSource)
 end
 
 local function isLowVfxDebrisTarget(instance: Instance): boolean
@@ -3159,21 +3153,6 @@ end
 
 if miscTab and type(miscTab.CreateToggle) == "function" then
 	pcall(function()
-		miscTab:CreateSection({ name = "Session" })
-	end)
-	pcall(function()
-		miscTab:CreateToggle({
-			Name = "Anti Auto Rejoin",
-			Flag = "Misc_AntiAutoRejoin",
-			CurrentValue = false,
-			Callback = function(value: boolean)
-				if App.alive then
-					App.antiAutoRejoinEnabled = value == true
-				end
-			end,
-		})
-	end)
-	pcall(function()
 		miscTab:CreateSection({ name = "Motion Blur" })
 	end)
 	pcall(function()
@@ -3522,20 +3501,6 @@ local antiAfkFarmJumpLoop = task.spawn(function()
 	end
 end)
 
-local antiAutoRejoinLoop = task.spawn(function()
-	while App.alive do
-		task.wait(300)
-		if not App.alive or not App.antiAutoRejoinEnabled then
-			continue
-		end
-		local currentCFrame = getPlayerCFrame()
-		queueEnvixHubReexecute(currentCFrame and currentCFrame.Position or nil)
-		pcall(function()
-			TeleportService:Teleport(game.PlaceId, localPlayer)
-		end)
-	end
-end)
-
 local autoTripleCoinsLoop = task.spawn(function()
 	runAutoBoostLoop("Triple Coins", function()
 		return App.autoTripleCoinsEnabled
@@ -3770,7 +3735,6 @@ App.onCleanup(function()
 	pcall(task.cancel, zoneScanLoop)
 	pcall(task.cancel, speedKeepAliveLoop)
 	pcall(task.cancel, antiAfkFarmJumpLoop)
-	pcall(task.cancel, antiAutoRejoinLoop)
 	pcall(task.cancel, autoTripleCoinsLoop)
 	pcall(task.cancel, autoTripleDamageLoop)
 	pcall(task.cancel, autoClaimPlaytimeLoop)

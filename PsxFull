@@ -100,6 +100,7 @@ local SELECT_COOLDOWN = 0.01
 local JOIN_SELECT_DELAY = 0.03
 -- Keep the full Select Coin -> Join Coin cycle at approximately 15/sec.
 local JOIN_COOLDOWN = math.max(0, (1 / 15) - JOIN_SELECT_DELAY)
+local SINGLE_REASSIGN_DELAY = 0.1
 local PET_POSITION_INTERVAL = 0.15
 local ZONE_BOUNDS_MARGIN = 18
 local COIN_SCAN_HALF_EXTENT = 250
@@ -221,10 +222,10 @@ local App = {
 	autoHatchEnabled = false,
 	proximityHatchEnabled = false,
 	eggHiderEnabled = false,
-	hatchCooldown = 0.25,
-	fastHatchDelay = 0.12,
+	hatchCooldown = 0.125,
+	fastHatchDelay = 0.125,
 	fastHatchMode = "1x",
-	fastHatchZone = "Christmas",
+	fastHatchZone = "",
 	fastHatchCount = 0,
 	instantPickupEnabled = false,
 	autoCollectOrbsEnabled = false,
@@ -388,6 +389,7 @@ local diamondTargetCoin: Instance? = nil
 local queuedCoins: { Instance } = {}
 local singlePetTargets: { [string]: Instance } = {}
 local lastSentPetTargets: { [string]: Instance } = {}
+local singlePetInvalidSince: { [string]: number } = {}
 local singlePetInstanceTargets: { [Instance]: Instance } = setmetatable({}, { __mode = "k" }) :: any
 local cachedLibrary: any = nil
 local cachedBuyEggRemote: RemoteFunction? = nil
@@ -2200,12 +2202,25 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 				end
 			end
 		end
-		-- Keep the assignment only while the coin remains an active farm target.
+		-- Coins can briefly report zero health during the final attack tick.
+		-- Hold the assignment for a short grace period before releasing it.
 		if assigned and assigned.Parent and assignedCoinStillListed then
+			singlePetInvalidSince[petId] = nil
 			assignedCounts[assigned] = (assignedCounts[assigned] or 0) + 1
+		elseif assigned then
+			local invalidSince = singlePetInvalidSince[petId] or os.clock()
+			singlePetInvalidSince[petId] = invalidSince
+			if os.clock() - invalidSince < SINGLE_REASSIGN_DELAY then
+				assignedCounts[assigned] = (assignedCounts[assigned] or 0) + 1
+			else
+				singlePetTargets[petId] = nil
+				lastSentPetTargets[petId] = nil
+				singlePetInvalidSince[petId] = nil
+			end
 		else
 			singlePetTargets[petId] = nil
 			lastSentPetTargets[petId] = nil
+			singlePetInvalidSince[petId] = nil
 		end
 	end
 	for petId in pairs(singlePetTargets) do
@@ -2216,6 +2231,7 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 		if not found then
 			singlePetTargets[petId] = nil
 			lastSentPetTargets[petId] = nil
+				singlePetInvalidSince[petId] = nil
 		end
 	end
 
@@ -2280,7 +2296,7 @@ local function positionPetsSingle(coins: { Instance }, itemsFolder: Instance?)
 			return
 		end
 		local coin = singlePetInstanceTargets[pet]
-		local pos = coin and getCoinTargetPosition(coin)
+			local pos = coin and (getCoinTargetPosition(coin) or getInstancePosition(coin))
 		if pet.Parent and pos then
 			setPetPosition(pet, pos)
 		end
@@ -2452,15 +2468,15 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 				Name = "Zone",
 				Flag = "Pets_FastHatchZone",
 				Options = FAST_HATCH_ZONES,
-				CurrentOption = { App.fastHatchZone },
+					CurrentOption = {},
 				MultipleOptions = false,
 				Callback = function(option: any)
 					if not App.alive then
 						return
 					end
 					local chosen = if typeof(option) == "table"
-						then tostring(option[1] or "Christmas")
-						else tostring(option or "Christmas")
+							then tostring(option[1] or "")
+							else tostring(option or "")
 					App.fastHatchZone = chosen
 					App.selectedEgg = ""
 					local options = getDirectoryEggOptions(chosen)
@@ -2476,7 +2492,7 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 			eggDropdown = petsTab:CreateDropdown({
 				Name = "Egg",
 				Flag = "Pets_Egg",
-				Options = getDirectoryEggOptions(App.fastHatchZone),
+					Options = {},
 				CurrentOption = {},
 				MultipleOptions = false,
 				Callback = function(option: any)
@@ -2640,15 +2656,15 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 				Name = "Zone",
 				Flag = "Pets_FastHatchZone",
 				Options = FAST_HATCH_ZONES,
-				CurrentOption = { App.fastHatchZone },
+					CurrentOption = {},
 				MultipleOptions = false,
 				Callback = function(option: any)
 					if not App.alive then
 						return
 					end
 					local chosen = if typeof(option) == "table"
-						then tostring(option[1] or "Christmas")
-						else tostring(option or "Christmas")
+							then tostring(option[1] or "")
+							else tostring(option or "")
 					App.fastHatchZone = chosen
 					App.selectedEgg = ""
 					local options = getDirectoryEggOptions(chosen)
@@ -2685,7 +2701,7 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 				petsTab:CreateInput({
 					Name = "Delay (s)",
 					Flag = "Pets_FastHatchDelay",
-					PlaceholderText = "0.12 (min 0.01)",
+						PlaceholderText = "0.125 (8/s; min 0.01)",
 					RemoveTextAfterFocusLost = false,
 					Callback = function(text: string)
 						if not App.alive then
@@ -2829,6 +2845,7 @@ if farmTab and type(farmTab.CreateDropdown) == "function" then
 			table.clear(singlePetTargets)
 			table.clear(singlePetInstanceTargets)
 			table.clear(lastSentPetTargets)
+			table.clear(singlePetInvalidSince)
 		end
 	end
 
@@ -2859,6 +2876,7 @@ if farmTab and type(farmTab.CreateToggle) == "function" then
 						table.clear(singlePetTargets)
 						table.clear(singlePetInstanceTargets)
 						table.clear(lastSentPetTargets)
+						table.clear(singlePetInvalidSince)
 					end
 				end
 			end,
@@ -3659,7 +3677,7 @@ local autoHatchLoop = task.spawn(function()
 					if normalizeText(tostring(targetEggId or "")) == "gold snowman egg" then
 					targetEggId = "Golden Snowman Egg"
 				end
-				if targetEggId == "" then
+					if targetEggId == "" and App.fastHatchZone ~= "" then
 					targetEggId = resolveZoneEggId(App.fastHatchZone)
 				end
 			end
@@ -3706,7 +3724,10 @@ local autoHatchLoop = task.spawn(function()
 			end
 			task.wait(App.hatchCooldown)
 		elseif targetEggId then
-			requestHatch(targetEggId)
+				local eggId = targetEggId
+				task.spawn(function()
+					requestHatch(eggId)
+				end)
 			task.wait(App.hatchCooldown)
 		else
 			task.wait(0.05)
@@ -4004,6 +4025,7 @@ App.onCleanup(function()
 	table.clear(singlePetTargets)
 	table.clear(singlePetInstanceTargets)
 	table.clear(lastSentPetTargets)
+	table.clear(singlePetInvalidSince)
 	latestTargetCoin = nil
 	diamondTargetCoin = nil
 end)

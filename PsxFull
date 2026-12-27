@@ -1412,6 +1412,14 @@ local function getCoinHealth(coin: Instance): number?
 	return if typeof(rawHp) == "number" then rawHp else tonumber(rawHp)
 end
 
+local function hasCoinHealthBar(coin: Instance): boolean
+	local pos = coin:FindFirstChild("POS")
+	local hud = pos and pos:FindFirstChild("HUD")
+	local progress = hud and hud:FindFirstChild("Progress")
+	local healthBar = progress and progress:FindFirstChild("Health")
+	return healthBar ~= nil
+end
+
 local function isCoinStillValid(coin: Instance?): boolean
 	if not coin or not coin.Parent then
 		return false
@@ -1668,9 +1676,21 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 					task.wait(JOIN_SELECT_DELAY)
 				end
 				if network and type(network.Invoke) == "function" then
-					sent = pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
+					local invokeOk, response = pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
+					sent = invokeOk and response ~= false
+					if type(response) == "table" then
+						if response.success == false or response.Success == false
+							or response.ok == false or response.Ok == false
+						then
+							sent = false
+						end
+					end
 				elseif signal and type(signal.Fire) == "function" then
 					sent = pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
+				end
+				if sent then
+					task.wait(0.05)
+					sent = request.coin.Parent ~= nil and hasCoinHealthBar(request.coin)
 				end
 				if sent and request.coin.Parent then
 					for _, petId in ipairs(request.petIds) do
@@ -2291,11 +2311,22 @@ end
 
 local function positionPetsSingle(coins: { Instance }, itemsFolder: Instance?)
 	local pets = findPetInstances(itemsFolder)
+	local playerCFrame = getPlayerCFrame()
+	local playerPos = playerCFrame and playerCFrame.Position
 	for _, pet in ipairs(pets) do
 		if not App.alive or not App.petInfiniteSpeedEnabled then
 			return
 		end
 		local coin = singlePetInstanceTargets[pet]
+		local coinPosition = coin and getInstancePosition(coin)
+		if playerPos and coinPosition then
+			local offset = coinPosition - playerPos
+			if math.abs(offset.X) > COIN_SCAN_HALF_EXTENT
+				or math.abs(offset.Z) > COIN_SCAN_HALF_EXTENT
+			then
+				continue
+			end
+		end
 			local pos = coin and (getCoinTargetPosition(coin) or getInstancePosition(coin))
 		if pet.Parent and pos then
 			setPetPosition(pet, pos)

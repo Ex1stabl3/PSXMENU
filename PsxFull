@@ -97,11 +97,12 @@ local COIN_INTERVAL = 0.2
 local PICKUP_INTERVAL = 0.2
 local ZONE_SCAN_INTERVAL = 1.5
 local SELECT_COOLDOWN = 0.01
-local JOIN_SELECT_DELAY = 0.03
--- Keep the full Select Coin -> Join Coin cycle at approximately 15/sec.
-local JOIN_COOLDOWN = math.max(0, (1 / 15) - JOIN_SELECT_DELAY)
+local JOIN_SELECT_DELAY = 0.12
+local JOIN_COOLDOWN = 0.12
 local SINGLE_REASSIGN_DELAY = 0.1
 local PET_POSITION_INTERVAL = 0.15
+local SINGLE_POSITION_INTERVAL = 0.05
+local PET_POSITION_EPSILON = 0.75
 local ZONE_BOUNDS_MARGIN = 18
 local COIN_SCAN_HALF_EXTENT = 250
 local PROXIMITY_HATCH_RADIUS = 10
@@ -223,7 +224,7 @@ local App = {
 	proximityHatchEnabled = false,
 	eggHiderEnabled = false,
 	hatchCooldown = 0.125,
-	fastHatchDelay = 0.125,
+	fastHatchDelay = 0.05,
 	fastHatchMode = "1x",
 	fastHatchZone = "",
 	fastHatchCount = 0,
@@ -238,6 +239,10 @@ local App = {
 	autoClaimRewardsEnabled = false,
 	autoGoldPetsEnabled = false,
 	autoRainbowPetsEnabled = false,
+	autoGoldQuery = "",
+	autoRainbowQuery = "",
+	autoFuseEnabled = false,
+	autoFuseQuery = "",
 	autoTripleCoinsEnabled = false,
 	autoTripleDamageEnabled = false,
 	targetWalkSpeed = 32,
@@ -648,11 +653,6 @@ local function setEggHiderEnabled(enabled: boolean)
 							for _, connection in ipairs(connections) do
 								local callback = connection.Function
 								if type(callback) == "function" then
-									local source = ""
-									pcall(function()
-										source = string.lower(debug.info(callback, "s"))
-									end)
-									if string.find(source, "open eggs", 1, true) then
 										local record: any = {
 											signal = openEggSignal,
 											connection = connection,
@@ -665,22 +665,13 @@ local function setEggHiderEnabled(enabled: boolean)
 											local disconnected = pcall(connection.Disconnect, connection)
 											record.disconnected = disconnected
 										end
-										table.insert(originalOpenEggHandlers, record)
-									end
+											table.insert(originalOpenEggHandlers, record)
 								end
 							end
 						end
 					end
 
 					table.insert(hatchHiderSignalConnections, openEggSignal:Connect(function(eggId: any, petResults: any)
-						local normalizedEggId = normalizeText(tostring(eggId or ""))
-						if normalizedEggId == "gold snowman egg" or normalizedEggId == "golden snowman egg" then
-							for _, record in ipairs(originalOpenEggHandlers) do
-								if type(record.callback) == "function" then
-									pcall(record.callback, eggId, petResults)
-								end
-							end
-						end
 						addHatchedPets(petResults, eggId)
 					end))
 				end
@@ -872,6 +863,10 @@ end
 
 local function setPetPosition(pet: Instance, targetPos: Vector3)
 	if not pet.Parent then
+		return
+	end
+	local currentPos = getInstancePosition(pet)
+	if currentPos and (currentPos - targetPos).Magnitude <= PET_POSITION_EPSILON then
 		return
 	end
 
@@ -1149,33 +1144,6 @@ local function isPositionInsidePartBounds(part: BasePart, worldPos: Vector3): bo
 		and math.abs(localPos.Z) <= half.Z
 end
 
-local function isPositionInsideAreaInstance(areaInst: Instance, worldPos: Vector3): boolean
-	if areaInst:IsA("BasePart") then
-		return isPositionInsidePartBounds(areaInst :: BasePart, worldPos)
-	end
-
-	if areaInst:IsA("Model") then
-		local okBounds, cf, size = pcall(function()
-			return (areaInst :: Model):GetBoundingBox()
-		end)
-		if okBounds and typeof(cf) == "CFrame" and typeof(size) == "Vector3" then
-			local localPos = cf:PointToObjectSpace(worldPos)
-			local half = (size * 0.5) + Vector3.new(ZONE_BOUNDS_MARGIN, 64, ZONE_BOUNDS_MARGIN)
-			return math.abs(localPos.X) <= half.X
-				and math.abs(localPos.Y) <= half.Y
-				and math.abs(localPos.Z) <= half.Z
-		end
-	end
-
-	for _, desc in ipairs(areaInst:GetDescendants()) do
-		if desc:IsA("BasePart") and isPositionInsidePartBounds(desc :: BasePart, worldPos) then
-			return true
-		end
-	end
-
-	return false
-end
-
 local function buildZoneGeometry(areaInst: Instance): any
 	if areaInst:IsA("BasePart") then
 		return { cf = areaInst.CFrame, size = areaInst.Size }
@@ -1410,14 +1378,6 @@ local function getCoinHealth(coin: Instance): number?
 		return nil
 	end
 	return if typeof(rawHp) == "number" then rawHp else tonumber(rawHp)
-end
-
-local function hasCoinHealthBar(coin: Instance): boolean
-	local pos = coin:FindFirstChild("POS")
-	local hud = pos and pos:FindFirstChild("HUD")
-	local progress = hud and hud:FindFirstChild("Progress")
-	local healthBar = progress and progress:FindFirstChild("Health")
-	return healthBar ~= nil
 end
 
 local function isCoinStillValid(coin: Instance?): boolean
@@ -1687,10 +1647,6 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 					end
 				elseif signal and type(signal.Fire) == "function" then
 					sent = pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
-				end
-				if sent then
-					task.wait(0.05)
-					sent = request.coin.Parent ~= nil and hasCoinHealthBar(request.coin)
 				end
 				if sent and request.coin.Parent then
 					for _, petId in ipairs(request.petIds) do
@@ -2225,8 +2181,25 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 		-- Coins can briefly report zero health during the final attack tick.
 		-- Hold the assignment for a short grace period before releasing it.
 		if assigned and assigned.Parent and assignedCoinStillListed then
-			singlePetInvalidSince[petId] = nil
-			assignedCounts[assigned] = (assignedCounts[assigned] or 0) + 1
+			local alreadyAssigned = (assignedCounts[assigned] or 0) > 0
+			local freeCoinAvailable = false
+			if alreadyAssigned then
+				for _, coin in ipairs(coins) do
+					if (assignedCounts[coin] or 0) == 0 then
+						freeCoinAvailable = true
+						break
+					end
+				end
+			end
+			if not alreadyAssigned or not freeCoinAvailable then
+				singlePetInvalidSince[petId] = nil
+				assignedCounts[assigned] = (assignedCounts[assigned] or 0) + 1
+			else
+				-- Rebalance a duplicate only when another valid coin is available.
+				singlePetTargets[petId] = nil
+				lastSentPetTargets[petId] = nil
+				singlePetInvalidSince[petId] = nil
+			end
 		elseif assigned then
 			local invalidSince = singlePetInvalidSince[petId] or os.clock()
 			singlePetInvalidSince[petId] = invalidSince
@@ -2276,6 +2249,19 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 			singlePetTargets[petId] = chosen
 			newlyAssigned[petId] = chosen
 			assignedCounts[chosen] = (assignedCounts[chosen] or 0) + 1
+		end
+	end
+
+	-- Reconcile every pet against the current priority-sorted coin list. This
+	-- prevents stale assignments from leaving pets on lower-priority coins.
+	if #coins > 0 then
+		for index, petId in ipairs(petIds) do
+			local desiredCoin = coins[((index - 1) % #coins) + 1]
+			if singlePetTargets[petId] ~= desiredCoin then
+				singlePetTargets[petId] = desiredCoin
+				lastSentPetTargets[petId] = nil
+				singlePetInvalidSince[petId] = nil
+			end
 		end
 	end
 
@@ -2444,6 +2430,10 @@ local function createTabSafe(win: any, tabName: string): any
 end
 
 -- Rayfield Gen2 Window & Tabs
+local function normalizeFuseName(value: any): string
+	return normalizeText(tostring(value or "")):gsub("[^%w]", "")
+end
+
 local window, windowError = createWindowSafe()
 if not window then
     showStartupError(windowError or "Rayfield did not create a window")
@@ -2463,7 +2453,7 @@ if statsTab then
 	end)
 	if type(statsTab.CreateText) == "function" then
 		local statRows = {
-			{ name = "Gingerbread", icon = "cookie" },
+				{ name = "Gingerbread", displayName = "Ginger", icon = "cookie" },
 			{ name = "Rainbow Coins", icon = "rainbow" },
 			{ name = "Diamonds", icon = "gem" },
 			{ name = "Tech Coins", icon = "cpu" },
@@ -2473,8 +2463,8 @@ if statsTab then
 		for _, row in ipairs(statRows) do
 			local ok, textRow = pcall(function()
 				return statsTab:CreateText({
-					name = row.name,
-					text = "0 / min",
+						name = row.displayName or row.name,
+						text = "Total: 0  |  0 / min",
 					icon = row.icon,
 				})
 			end)
@@ -2574,20 +2564,16 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 				end,
 			})
 		end)
-		pcall(function()
-			petsTab:CreateSlider({
-				Name = "Delay (s)",
-				Flag = "Pets_FastHatchDelay",
-				Range = { 0.01, 0.5 },
-				Increment = 0.01,
-				CurrentValue = math.clamp(App.fastHatchDelay, 0.01, 0.5),
-				Callback = function(value: number)
-					if App.alive then
-						App.fastHatchDelay = math.clamp(value, 0.01, 0.5)
-					end
-				end,
-			})
-		end)
+			pcall(function()
+				petsTab:CreateToggle({
+					Name = "Egg Hider",
+					Flag = "Pets_EggHider_Fast_Main",
+					CurrentValue = false,
+					Callback = function(value: boolean)
+						if App.alive then setEggHiderEnabled(value == true) end
+					end,
+				})
+			end)
 	end
 
 	if not isTargetFastHatchGame() then
@@ -2727,25 +2713,18 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 				end,
 			})
 		end)
-		if type(petsTab.CreateInput) == "function" then
-			pcall(function()
-				petsTab:CreateInput({
-					Name = "Delay (s)",
-					Flag = "Pets_FastHatchDelay",
-						PlaceholderText = "0.125 (8/s; min 0.01)",
-					RemoveTextAfterFocusLost = false,
-					Callback = function(text: string)
-						if not App.alive then
-							return
-						end
-						local parsed = tonumber(text)
-						if parsed then
-							App.fastHatchDelay = math.max(0.01, parsed)
-						end
-					end,
-				})
-			end)
-		end
+		pcall(function()
+			petsTab:CreateToggle({
+				Name = "Egg Hider",
+				Flag = "Pets_EggHider_Fast",
+				CurrentValue = false,
+				Callback = function(value: boolean)
+					if App.alive then
+						setEggHiderEnabled(value == true)
+					end
+				end,
+			})
+		end)
 	end
 	end
 
@@ -2801,6 +2780,30 @@ if petsTab and type(petsTab.CreateToggle) == "function" then
 			end,
 		})
 	end)
+		if type(petsTab.CreateInput) == "function" then
+			pcall(function()
+				petsTab:CreateInput({
+					Name = "Gold Pets (comma-separated, each 1-6)",
+					Flag = "Pets_AutoGoldQuery",
+					PlaceholderText = "northpole6, cat3",
+					RemoveTextAfterFocusLost = false,
+					Callback = function(value: string)
+						if App.alive then App.autoGoldQuery = tostring(value or "") end
+					end,
+				})
+			end)
+			pcall(function()
+				petsTab:CreateInput({
+					Name = "Rainbow Pets (Golden, comma-separated, each 1-6)",
+					Flag = "Pets_AutoRainbowQuery",
+					PlaceholderText = "goldennorthpole6, goldencat3",
+					RemoveTextAfterFocusLost = false,
+					Callback = function(value: string)
+						if App.alive then App.autoRainbowQuery = tostring(value or "") end
+					end,
+				})
+			end)
+		end
 end
 
 local currentZoneOptions = scanZonesFromMap()
@@ -2901,14 +2904,12 @@ if farmTab and type(farmTab.CreateToggle) == "function" then
 			Callback = function(val: boolean)
 				if App.alive then
 					App.autofarmEnabled = val == true
-					if not App.autofarmEnabled then
 						latestTargetCoin = nil
 						table.clear(queuedCoins)
 						table.clear(singlePetTargets)
 						table.clear(singlePetInstanceTargets)
 						table.clear(lastSentPetTargets)
 						table.clear(singlePetInvalidSince)
-					end
 				end
 			end,
 		})
@@ -3053,6 +3054,141 @@ if playerTab and type(playerTab.CreateDropdown) == "function" then
 				end,
 			})
 		end)
+		if type(petsTab.CreateInput) == "function" then
+			pcall(function()
+				petsTab:CreateSection("Auto Fuse")
+				petsTab:CreateInput({
+					Name = "Fuse Pattern",
+					Flag = "Pets_FusePattern",
+					PlaceholderText = "goldenshinycat12",
+					RemoveTextAfterFocusLost = false,
+					Callback = function(value: string)
+						if App.alive then
+							App.autoFuseQuery = normalizeText(value or "")
+						end
+					end,
+				})
+			end)
+		end
+		pcall(function()
+			petsTab:CreateToggle({
+				Name = "Auto Fuse",
+				Flag = "Pets_AutoFuse",
+				CurrentValue = false,
+				Callback = function(value: boolean)
+					if App.alive then
+						App.autoFuseEnabled = value == true
+					end
+				end,
+			})
+		end)
+		local fusePresetOptions = {
+			"rainbownorthpolebunny12",
+			"rainbownutcrackercat12",
+			"goldennorthpolebunny12",
+		}
+		local fusePresetDropdown: any = nil
+		local customFusePetName = ""
+		local customFuseCount = "12"
+		local customFuseVariant = "Normal"
+		local fuseVariantPrefixes = {
+			Normal = "",
+			Golden = "golden",
+			Rainbow = "rainbow",
+			Shiny = "shiny",
+			["Golden Shiny"] = "goldenshiny",
+			["Golden Rainbow"] = "goldenrainbow",
+			["Rainbow Shiny"] = "rainbowshiny",
+			["Golden Rainbow Shiny"] = "goldenrainbowshiny",
+		}
+
+		if type(petsTab.CreateDropdown) == "function" then
+			pcall(function()
+				fusePresetDropdown = petsTab:CreateDropdown({
+					Name = "Fuse Presets",
+					Flag = "Pets_FusePreset",
+					Options = fusePresetOptions,
+					CurrentOption = {},
+					MultipleOptions = false,
+					Callback = function(option: any)
+						if App.alive then
+							App.autoFuseQuery = if typeof(option) == "table"
+								then tostring(option[1] or "")
+								else tostring(option or "")
+						end
+					end,
+				})
+			end)
+		end
+
+		if type(petsTab.CreateInput) == "function" then
+			pcall(function()
+				petsTab:CreateInput({
+					Name = "Custom Pet Name",
+					Flag = "Pets_CustomFusePet",
+					PlaceholderText = "nutcrackercat",
+					RemoveTextAfterFocusLost = false,
+					Callback = function(value: string)
+						customFusePetName = tostring(value or "")
+					end,
+				})
+			end)
+			pcall(function()
+				petsTab:CreateInput({
+					Name = "Custom Fuse Count",
+					Flag = "Pets_CustomFuseCount",
+					PlaceholderText = "12",
+					RemoveTextAfterFocusLost = false,
+					Callback = function(value: string)
+						customFuseCount = tostring(value or "")
+					end,
+				})
+			end)
+		end
+
+		if type(petsTab.CreateDropdown) == "function" then
+			pcall(function()
+				petsTab:CreateDropdown({
+					Name = "Custom Fuse Variant",
+					Flag = "Pets_CustomFuseVariant",
+					Options = { "Normal", "Golden", "Rainbow", "Shiny", "Golden Shiny", "Golden Rainbow", "Rainbow Shiny", "Golden Rainbow Shiny" },
+					CurrentOption = { "Normal" },
+					MultipleOptions = false,
+					Callback = function(option: any)
+						customFuseVariant = if typeof(option) == "table"
+							then tostring(option[1] or "Normal")
+							else tostring(option or "Normal")
+					end,
+				})
+			end)
+		end
+
+		if type(petsTab.CreateButton) == "function" then
+			pcall(function()
+				petsTab:CreateButton({
+					Name = "Create Custom Fuse Preset",
+					Callback = function()
+						local name = normalizeFuseName(customFusePetName)
+						local count = tonumber(customFuseCount)
+						local prefix = fuseVariantPrefixes[customFuseVariant] or ""
+						if name == "" or not count or count < 3 then
+							warn("Auto Fuse: enter a pet name and a count of at least 3")
+							return
+						end
+						local preset = prefix .. name .. tostring(math.floor(count))
+						local exists = false
+						for _, option in ipairs(fusePresetOptions) do
+							if option == preset then exists = true break end
+						end
+						if not exists then table.insert(fusePresetOptions, preset) end
+						App.autoFuseQuery = preset
+						if fusePresetDropdown and type(fusePresetDropdown.Refresh) == "function" then
+							pcall(function() fusePresetDropdown:Refresh(fusePresetOptions, true) end)
+						end
+					end,
+				})
+			end)
+		end
 	end
 end
 
@@ -3597,6 +3733,11 @@ local petHeartbeatConn = RunService.Heartbeat:Connect(function()
 	-- Single mode needs continuous correction: waiting 0.15 seconds between
 	-- snaps lets the game's pet controller pull pets away from their coin.
 	if farmActive and App.farmingMode == "Single" then
+		local now = os.clock()
+		if now - lastPetPositionAt < SINGLE_POSITION_INTERVAL then
+			return
+		end
+		lastPetPositionAt = now
 		positionPetsSingle(queuedCoins, itemsFolder)
 		return
 	end
@@ -3725,7 +3866,7 @@ local autoHatchLoop = task.spawn(function()
 					end
 				end)
 			end
-			task.wait(math.max(0.01, tonumber(App.fastHatchDelay) or 0.12))
+				task.wait(0.05)
 			continue
 		end
 
@@ -3783,7 +3924,7 @@ local function fireGuiButton(button: any): boolean
 	return false
 end
 
-local function repeatGoldenMachine(machineName: string): boolean
+local function _repeatGoldenMachineLegacy(machineName: string): boolean
 	local lib = getLibrary()
 	local machineGui = lib and lib.GUI and lib.GUI[machineName]
 	local repeatButton = machineGui and machineGui.Side and machineGui.Side.Repeat
@@ -3824,13 +3965,146 @@ local function repeatGoldenMachine(machineName: string): boolean
 	return true
 end
 
+local function _convertEligiblePetsLegacy(machineName: string): boolean
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	local directory = lib and lib.Directory and lib.Directory.Pets
+	local network = lib and lib.Network
+	if not save or type(save.Get) ~= "function" or type(directory) ~= "table"
+		or not network or type(network.Invoke) ~= "function" then
+		return false
+	end
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" or type(data.Pets) ~= "table" then
+		return false
+	end
+
+	local wantRainbow = machineName == "Rainbow"
+	local groups: { [string]: { string } } = {}
+	for _, pet in ipairs(data.Pets) do
+		if type(pet) == "table" and pet.uid and not pet.l then
+			local petData = directory[pet.id]
+			local rarity = type(petData) == "table" and petData.rarity
+			local eligible = type(petData) == "table"
+				and not petData.isPremium and not petData.isGift and not pet.dm
+				and rarity ~= "Mythical" and rarity ~= "Secret"
+				and rarity ~= "Exclusive" and rarity ~= "Event"
+			if wantRainbow then
+				eligible = eligible and pet.g == true and pet.r ~= true
+			else
+				eligible = eligible and pet.g ~= true and pet.r ~= true
+			end
+			if eligible then
+				local key = tostring(pet.id) .. ":" .. tostring(pet.hc == true)
+				groups[key] = groups[key] or {}
+				table.insert(groups[key], tostring(pet.uid))
+			end
+		end
+	end
+
+	local selected: { string }? = nil
+	for _, group in pairs(groups) do
+		if #group > 0 then
+			selected = {}
+			for i = 1, math.min(#group, 5) do
+				table.insert(selected, group[i])
+			end
+			break
+		end
+	end
+	if not selected or #selected == 0 then return false end
+	local remoteName = if wantRainbow then "Use Rainbow Machine" else "Use Golden Machine"
+	local invoked, success = pcall(network.Invoke, remoteName, selected)
+	if not invoked or success == false then return false end
+	task.wait(0.5)
+	return true
+end
+
+local function getMachinePetIds(query: string, machineName: string): ({ string }?, string?)
+	local wantRainbow = machineName == "Rainbow"
+	local patterns = {}
+	for part in string.gmatch(query, "[^,]+") do
+		local compact = normalizeFuseName(part)
+		local namePart, countText = string.match(compact, "^(.-)(%d+)$")
+		local count = tonumber(countText)
+		if not namePart or not count or count < 1 or count > 6 then
+			return nil, "Use pet patterns like northpole6, cat3"
+		end
+		local goldenPrefix = string.sub(namePart, 1, 6) == "golden"
+		if wantRainbow and not goldenPrefix then
+			return nil, "Rainbow patterns must start with golden, e.g. goldennorthpole6"
+		end
+		if goldenPrefix then namePart = string.sub(namePart, 7) end
+		table.insert(patterns, { name = namePart, count = math.floor(count) })
+	end
+
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	local directory = lib and lib.Directory and lib.Directory.Pets
+	if not save or type(save.Get) ~= "function" or type(directory) ~= "table" then
+		return nil, "Pet save data is unavailable"
+	end
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" or type(data.Pets) ~= "table" then
+		return nil, "Pet inventory is unavailable"
+	end
+
+	for _, pattern in ipairs(patterns) do
+		local groups: { [string]: { string } } = {}
+		for _, pet in ipairs(data.Pets) do
+			if type(pet) == "table" and pet.uid and not pet.l then
+				local petData = directory[pet.id]
+				local rarity = type(petData) == "table" and petData.rarity
+				local eligible = type(petData) == "table"
+					and not petData.isPremium and not petData.isGift and not pet.dm
+					and rarity ~= "Mythical" and rarity ~= "Secret"
+					and rarity ~= "Exclusive" and rarity ~= "Event"
+				if wantRainbow then
+					eligible = eligible and pet.g == true and pet.r ~= true
+				else
+					eligible = eligible and pet.g ~= true and pet.r ~= true
+				end
+				if eligible and normalizeFuseName(petData.name or petData.displayName or pet.id) == pattern.name then
+					local key = tostring(pet.id) .. ":" .. tostring(pet.hc == true)
+					groups[key] = groups[key] or {}
+					table.insert(groups[key], tostring(pet.uid))
+				end
+			end
+		end
+		for _, group in pairs(groups) do
+			if #group >= pattern.count then
+				local selected = {}
+				for i = 1, pattern.count do table.insert(selected, group[i]) end
+				return selected, nil
+			end
+		end
+	end
+	return nil, "Not enough matching pets are available"
+end
+
+local function convertQueriedPets(machineName: string, query: string): boolean
+	local selected, errorMessage = getMachinePetIds(query, machineName)
+	if not selected then
+		warn(machineName .. " machine: " .. tostring(errorMessage))
+		return false
+	end
+	local lib = getLibrary()
+	local network = lib and lib.Network
+	if not network or type(network.Invoke) ~= "function" then return false end
+	local remoteName = if machineName == "Rainbow" then "Use Rainbow Machine" else "Use Golden Machine"
+	local ok, success = pcall(network.Invoke, remoteName, selected)
+	if not ok or success == false then return false end
+	task.wait(0.5)
+	return true
+end
+
 local autoGoldPetsLoop = task.spawn(function()
 	while App.alive do
 		task.wait(0.1)
 		if not App.alive or not App.autoGoldPetsEnabled then
 			continue
 		end
-		repeatGoldenMachine("Golden")
+		if App.autoGoldQuery ~= "" then convertQueriedPets("Golden", App.autoGoldQuery) end
 	end
 end)
 
@@ -3840,7 +4114,156 @@ local autoRainbowPetsLoop = task.spawn(function()
 		if not App.alive or not App.autoRainbowPetsEnabled then
 			continue
 		end
-		repeatGoldenMachine("Rainbow")
+		if App.autoRainbowQuery ~= "" then convertQueriedPets("Rainbow", App.autoRainbowQuery) end
+	end
+end)
+
+local function parseFuseQuery(query: string): any
+	local compact = normalizeFuseName(query)
+	local namePart, countText = string.match(compact, "^(.-)(%d+)$")
+	local count = tonumber(countText)
+	if not namePart or not count or count < 3 then
+		return nil
+	end
+
+	local golden = false
+	local rainbow = false
+	local shiny = false
+	local changed = true
+	while changed do
+		changed = false
+		if string.sub(namePart, 1, 6) == "golden" then
+			golden = true
+			namePart = string.sub(namePart, 7)
+			changed = true
+		elseif string.sub(namePart, 1, 4) == "gold" then
+			golden = true
+			namePart = string.sub(namePart, 5)
+			changed = true
+		elseif string.sub(namePart, 1, 7) == "rainbow" then
+			rainbow = true
+			namePart = string.sub(namePart, 8)
+			changed = true
+		elseif string.sub(namePart, 1, 5) == "shiny" then
+			shiny = true
+			namePart = string.sub(namePart, 6)
+			changed = true
+		end
+	end
+
+	if namePart == "" then
+		return nil
+	end
+	return namePart, math.floor(count), golden, rainbow, shiny
+end
+
+
+local function parseFuseQueries(query: string): any
+	local patterns = {}
+	local total = 0
+	for part in string.gmatch(query, "[^,]+") do
+		local baseName, count, golden, rainbow, shiny = parseFuseQuery(part)
+		if not baseName or not count then
+			return nil, "Use patterns like goldencat3, rainbowcat9"
+		end
+		table.insert(patterns, {
+			baseName = baseName,
+			count = count,
+			golden = golden,
+			rainbow = rainbow,
+			shiny = shiny,
+		})
+		total += count
+	end
+	if total < 3 then
+		return nil, "The total fuse count must be at least 3"
+	end
+	if total > 12 then
+		return nil, "The total fuse count cannot exceed 12"
+	end
+	return patterns, total
+end
+
+local function getFusePetIds(query: string): any
+	local patterns, requestedTotal = parseFuseQueries(query)
+	if not patterns or type(requestedTotal) ~= "number" then
+		return nil, tostring(requestedTotal or "Use comma-separated patterns with a total of 3-12 pets")
+	end
+
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	local directory = lib and lib.Directory and lib.Directory.Pets
+	if not save or type(save.Get) ~= "function" or type(directory) ~= "table" then
+		return nil, "Pet save data is unavailable"
+	end
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" or type(data.Pets) ~= "table" then
+		return nil, "Pet inventory is unavailable"
+	end
+
+	local matching: { string } = {}
+	local used: { [string]: boolean } = {}
+	for _, pattern in ipairs(patterns) do
+		local foundForPattern = 0
+		for _, pet in ipairs(data.Pets) do
+			if type(pet) == "table" and pet.uid and not pet.l then
+				local uid = tostring(pet.uid)
+				local petData = directory[pet.id]
+				local rarity = type(petData) == "table" and petData.rarity
+				local excluded = type(petData) == "table"
+					and (petData.isPremium or rarity == "Event" or rarity == "Exclusive"
+						or rarity == "Secret" or rarity == "Mythical" or petData.isGift)
+				if not used[uid] and not excluded and type(petData) == "table" then
+					local petName = normalizeFuseName(petData.name or petData.displayName or pet.id)
+					if petName == pattern.baseName
+						and (pet.g == true) == pattern.golden
+						and (pet.r == true) == pattern.rainbow
+						and (pet.sh == true) == pattern.shiny
+					then
+						table.insert(matching, uid)
+						used[uid] = true
+						foundForPattern += 1
+						if foundForPattern >= pattern.count then break end
+					end
+					end
+				end
+			end
+		if foundForPattern < pattern.count then
+			return nil, "Only " .. tostring(foundForPattern) .. "/" .. tostring(pattern.count)
+				.. " available for " .. tostring(pattern.baseName)
+		end
+	end
+	return matching, nil
+end
+
+local function fuseMatchingPets(query: string): boolean
+	local petIds, errorMessage = getFusePetIds(query)
+	if not petIds then
+		warn("Auto Fuse: " .. tostring(errorMessage))
+		return false
+	end
+	local lib = getLibrary()
+	local network = lib and lib.Network
+	if not network or type(network.Invoke) ~= "function" then
+		warn("Auto Fuse: Fuse Pets network is unavailable")
+		return false
+	end
+	local ok, success, response = pcall(network.Invoke, "Fuse Pets", petIds)
+	if not ok or success == false then
+		warn("Auto Fuse failed:", response or success)
+		return false
+	end
+	return true
+end
+
+local autoFuseLoop = task.spawn(function()
+	while App.alive do
+		if App.autoFuseEnabled and App.autoFuseQuery ~= "" then
+			fuseMatchingPets(App.autoFuseQuery)
+			task.wait(0.6)
+		else
+			task.wait(0.25)
+		end
 	end
 end)
 
@@ -3950,9 +4373,11 @@ local function readCurrencyAmounts(): { [string]: number }
 				return nil
 			end
 			for _, currency in ipairs(wanted) do
-				local savedAmount = findCurrencyValue(data, 0, currency.aliases)
-				if savedAmount ~= nil then
-					amounts[currency.name] = savedAmount
+				if amounts[currency.name] == nil then
+					local savedAmount = findCurrencyValue(data, 0, currency.aliases)
+					if savedAmount ~= nil then
+						amounts[currency.name] = savedAmount
+					end
 				end
 			end
 		end
@@ -3996,7 +4421,10 @@ local statsLoop = task.spawn(function()
 				local elapsed = math.max(1, math.min(60, now - oldest + 2))
 				local stat = statsControls[currency.name]
 				if stat and type(stat.Set) == "function" then
-					pcall(function() stat:Set(formatStatNumber(gained * 60 / elapsed) .. " / min") end)
+						local perMinute = gained * 60 / elapsed
+						pcall(function()
+							stat:Set("Total: " .. formatStatNumber(amount) .. "  |  " .. formatStatNumber(perMinute) .. " / min")
+						end)
 				end
 			end
 		end
@@ -4041,6 +4469,7 @@ App.onCleanup(function()
 	pcall(task.cancel, autoHatchLoop)
 	pcall(task.cancel, autoGoldPetsLoop)
 	pcall(task.cancel, autoRainbowPetsLoop)
+	pcall(task.cancel, autoFuseLoop)
 	pcall(task.cancel, statsLoop)
 
 	local hum = getHumanoid()

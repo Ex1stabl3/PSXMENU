@@ -97,7 +97,9 @@ local COIN_INTERVAL = 0.2
 local PICKUP_INTERVAL = 0.2
 local ZONE_SCAN_INTERVAL = 1.5
 local SELECT_COOLDOWN = 0.01
-local JOIN_COOLDOWN = 0.2
+local JOIN_SELECT_DELAY = 0.03
+-- Keep the full Select Coin -> Join Coin cycle at approximately 15/sec.
+local JOIN_COOLDOWN = math.max(0, (1 / 15) - JOIN_SELECT_DELAY)
 local PET_POSITION_INTERVAL = 0.15
 local ZONE_BOUNDS_MARGIN = 18
 local COIN_SCAN_HALF_EXTENT = 250
@@ -1659,6 +1661,10 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 			local network = lib and lib.Network
 			local signal = lib and lib.Signal
 				local sent = false
+				if signal and type(signal.Fire) == "function" then
+					pcall(signal.Fire, "Select Coin", request.coin)
+					task.wait(JOIN_SELECT_DELAY)
+				end
 				if network and type(network.Invoke) == "function" then
 					sent = pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
 				elseif signal and type(signal.Fire) == "function" then
@@ -1700,17 +1706,9 @@ local function trySelectCoin(coin: Instance, overridePetIds: { string }?): boole
 		return false
 	end
 
-	local lib = getLibrary()
-	local signal = lib and lib.Signal
-	if signal and type(signal.Fire) == "function" then
-		local ok = pcall(signal.Fire, "Select Coin", coin)
-		if ok then
-			selectedCooldowns[coin] = now
-			local petIds = overridePetIds or getEquippedPetIds(getItemsFolder())
-			return fireJoinCoin(coin, petIds)
-		end
-	end
-	return false
+	selectedCooldowns[coin] = now
+	local petIds = overridePetIds or getEquippedPetIds(getItemsFolder())
+	return fireJoinCoin(coin, petIds)
 end
 
 local function scanZonesFromMap(): { string }
@@ -2276,9 +2274,6 @@ local function positionPetsBulk(destPos: Vector3, itemsFolder: Instance?)
 end
 
 local function positionPetsSingle(coins: { Instance }, itemsFolder: Instance?)
-	if #coins == 0 then
-		return
-	end
 	local pets = findPetInstances(itemsFolder)
 	for _, pet in ipairs(pets) do
 		if not App.alive or not App.petInfiniteSpeedEnabled then
@@ -3548,20 +3543,20 @@ local petHeartbeatConn = RunService.Heartbeat:Connect(function()
 		return
 	end
 
+	local itemsFolder = getItemsFolder()
+	local farmActive = App.autofarmEnabled or App.diamondFarmEnabled
+	-- Single mode needs continuous correction: waiting 0.15 seconds between
+	-- snaps lets the game's pet controller pull pets away from their coin.
+	if farmActive and App.farmingMode == "Single" then
+		positionPetsSingle(queuedCoins, itemsFolder)
+		return
+	end
+
 	local now = os.clock()
 	if now - lastPetPositionAt < PET_POSITION_INTERVAL then
 		return
 	end
 	lastPetPositionAt = now
-
-	local itemsFolder = getItemsFolder()
-	local farmActive = App.autofarmEnabled or App.diamondFarmEnabled
-	if farmActive and App.farmingMode == "Single" then
-		if #queuedCoins > 0 then
-			positionPetsSingle(queuedCoins, itemsFolder)
-		end
-		return
-	end
 
 	if latestTargetCoin and isCoinStillValid(latestTargetCoin) then
 		local destPos = getCoinTargetPosition(latestTargetCoin)
@@ -3847,8 +3842,6 @@ local function readCurrencyAmounts(): { [string]: number }
 	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
 	local main = playerGui and playerGui:FindFirstChild("Main")
 	local right = main and main:FindFirstChild("Right")
-	if not right then return {} end
-
 	local amounts: { [string]: number } = {}
 	local uiCurrencies = {
 		{ uiName = "Gingerbread", statName = "Gingerbread" },
@@ -3858,16 +3851,57 @@ local function readCurrencyAmounts(): { [string]: number }
 		{ uiName = "Rainbow Coins", statName = "Rainbow Coins" },
 		{ uiName = "Diamonds", statName = "Gems" },
 	}
-	for _, currency in ipairs(uiCurrencies) do
-		local container = right:FindFirstChild(currency.uiName)
-		local amountLabel = container and container:FindFirstChild("Amount")
-		if amountLabel and amountLabel:IsA("TextLabel") then
-			local raw = string.gsub(amountLabel.Text, ",", "")
-			local numberText, suffix = string.match(raw, "^([%d%.]+)([%a]?)$")
-			local amount = tonumber(numberText)
-			if amount then
-				local multiplier = ({ k = 1e3, m = 1e6, b = 1e9, t = 1e12, q = 1e15 })[string.lower(suffix or "")] or 1
-				amounts[currency.statName] = amount * multiplier
+	if right then
+		for _, currency in ipairs(uiCurrencies) do
+			local container = right:FindFirstChild(currency.uiName)
+			local amountLabel = container and container:FindFirstChild("Amount")
+			if amountLabel and amountLabel:IsA("TextLabel") then
+				local raw = string.gsub(amountLabel.Text, ",", "")
+				local numberText, suffix = string.match(raw, "^([%d%.]+)([%a]?)$")
+				local amount = tonumber(numberText)
+				if amount then
+					local multiplier = ({ k = 1e3, m = 1e6, b = 1e9, t = 1e12, q = 1e15 })[string.lower(suffix or "")] or 1
+					amounts[currency.statName] = amount * multiplier
+				end
+			end
+		end
+	end
+
+	-- Some worlds hide currencies from the HUD. Read missing values from the
+	-- saved player data so the rate tracker continues across every zone.
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	if save and type(save.Get) == "function" then
+		local ok, data = pcall(save.Get)
+		if ok and type(data) == "table" then
+			local wanted = {
+				{ name = "Gingerbread", aliases = { gingerbread = true } },
+				{ name = "Coins", aliases = { coins = true, coin = true } },
+				{ name = "Fantasy Coins", aliases = { fantasycoins = true } },
+				{ name = "Tech Coins", aliases = { techcoins = true } },
+				{ name = "Rainbow Coins", aliases = { rainbowcoins = true } },
+				{ name = "Gems", aliases = { gems = true, diamonds = true } },
+			}
+			local function findCurrencyValue(value: any, depth: number, aliases: { [string]: boolean }): number?
+				if depth > 4 or type(value) ~= "table" then return nil end
+				for key, child in pairs(value) do
+					local normalizedKey = normalizeText(tostring(key)):gsub("[^%w]", "")
+					if aliases[normalizedKey] then
+						local numberValue = tonumber(child)
+						if numberValue then return numberValue end
+					end
+					if type(child) == "table" then
+						local nested = findCurrencyValue(child, depth + 1, aliases)
+						if nested ~= nil then return nested end
+					end
+				end
+				return nil
+			end
+			for _, currency in ipairs(wanted) do
+				local savedAmount = findCurrencyValue(data, 0, currency.aliases)
+				if savedAmount ~= nil then
+					amounts[currency.name] = savedAmount
+				end
 			end
 		end
 	end

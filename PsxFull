@@ -4,37 +4,35 @@ local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
 local VirtualUser = game:GetService("VirtualUser")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 local localPlayer = Players.LocalPlayer
 
+local idleTrackingGuardConnection: RBXScriptConnection? = nil
+
 if game.GameId == 7234649303 then
-	local playerScripts = localPlayer:FindFirstChildOfClass("PlayerScripts")
-		or localPlayer:FindFirstChild("PlayerScripts")
-	if playerScripts then
-		local idleTracking = playerScripts:FindFirstChild("Idle Tracking")
-		if idleTracking then
-			pcall(function()
-				idleTracking:Destroy()
-			end)
+	task.spawn(function()
+		local playerScripts = localPlayer:FindFirstChildOfClass("PlayerScripts")
+			or localPlayer:WaitForChild("PlayerScripts", 30)
+		if not playerScripts then
+			return
 		end
-		local idleTrackingConnection: RBXScriptConnection?
-		idleTrackingConnection = playerScripts.ChildAdded:Connect(function(child)
-			if child.Name == "Idle Tracking" then
+
+		local function removeIdleTracking(child: Instance?)
+			if child and child.Name == "Idle Tracking" then
 				pcall(function()
 					child:Destroy()
 				end)
-				if idleTrackingConnection then
-					idleTrackingConnection:Disconnect()
-					idleTrackingConnection = nil
-				end
+			end
+		end
+
+		removeIdleTracking(playerScripts:FindFirstChild("Idle Tracking"))
+		idleTrackingGuardConnection = playerScripts.ChildAdded:Connect(function(child)
+			if child.Name == "Idle Tracking" then
+				task.defer(removeIdleTracking, child)
 			end
 		end)
-		task.delay(5, function()
-			if idleTrackingConnection then
-				idleTrackingConnection:Disconnect()
-				idleTrackingConnection = nil
-			end
-		end)
-	end
+	end)
 end
 
 local Rayfield
@@ -401,6 +399,21 @@ local cachedBuyEggRemote: RemoteFunction? = nil
 local antiAfkConnection: RBXScriptConnection? = nil
 local lastHatchWarningAt = 0
 local lastPetPositionAt = 0
+
+local function sendAntiAfkActivity()
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end)
+	pcall(function()
+		local mousePosition = UserInputService:GetMouseLocation()
+		VirtualInputManager:SendMouseMoveEvent(mousePosition.X, mousePosition.Y, game)
+	end)
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F13, false, game)
+		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F13, false, game)
+	end)
+end
 
 local validCoinTypeSet: { [string]: boolean } = {}
 for _, name in ipairs(COIN_TYPE_NAMES) do
@@ -2796,7 +2809,7 @@ if petsTab and type(petsTab.CreateToggle) == "function" then
 				petsTab:CreateInput({
 					Name = "Rainbow Pets (Golden, comma-separated, each 1-6)",
 					Flag = "Pets_AutoRainbowQuery",
-					PlaceholderText = "goldennorthpole6, goldencat3",
+					PlaceholderText = "gnorthpole6, gcat3",
 					RemoveTextAfterFocusLost = false,
 					Callback = function(value: string)
 						if App.alive then App.autoRainbowQuery = tostring(value or "") end
@@ -3060,7 +3073,7 @@ if playerTab and type(playerTab.CreateDropdown) == "function" then
 				petsTab:CreateInput({
 					Name = "Fuse Pattern",
 					Flag = "Pets_FusePattern",
-					PlaceholderText = "goldenshinycat12",
+					PlaceholderText = "rbnorthpolebunny12, gcat3",
 					RemoveTextAfterFocusLost = false,
 					Callback = function(value: string)
 						if App.alive then
@@ -3446,12 +3459,10 @@ if miscTab and type(miscTab.CreateToggle) == "function" then
 					antiAfkConnection = nil
 				end
 				if App.antiAfkEnabled then
+					sendAntiAfkActivity()
 					antiAfkConnection = localPlayer.Idled:Connect(function()
 						if App.alive and App.antiAfkEnabled then
-							pcall(function()
-								VirtualUser:CaptureController()
-								VirtualUser:ClickButton2(Vector2.new())
-							end)
+							sendAntiAfkActivity()
 						end
 					end)
 				end
@@ -3822,6 +3833,15 @@ local antiAfkFarmJumpLoop = task.spawn(function()
 	end
 end)
 
+local antiAfkKeepAliveLoop = task.spawn(function()
+	while App.alive do
+		task.wait(30)
+		if App.alive and App.antiAfkEnabled then
+			sendAntiAfkActivity()
+		end
+	end
+end)
+
 local autoTripleCoinsLoop = task.spawn(function()
 	runAutoBoostLoop("Triple Coins", function()
 		return App.autoTripleCoinsEnabled
@@ -4031,10 +4051,15 @@ local function getMachinePetIds(query: string, machineName: string): ({ string }
 			return nil, "Use pet patterns like northpole6, cat3"
 		end
 		local goldenPrefix = string.sub(namePart, 1, 6) == "golden"
+			or string.sub(namePart, 1, 1) == "g"
 		if wantRainbow and not goldenPrefix then
-			return nil, "Rainbow patterns must start with golden, e.g. goldennorthpole6"
+			return nil, "Rainbow patterns must start with golden or g, e.g. goldennorthpole6 or gnorthpole6"
 		end
-		if goldenPrefix then namePart = string.sub(namePart, 7) end
+		if string.sub(namePart, 1, 6) == "golden" then
+			namePart = string.sub(namePart, 7)
+		elseif string.sub(namePart, 1, 1) == "g" then
+			namePart = string.sub(namePart, 2)
+		end
 		table.insert(patterns, { name = namePart, count = math.floor(count) })
 	end
 
@@ -4144,9 +4169,17 @@ local function parseFuseQuery(query: string): any
 			rainbow = true
 			namePart = string.sub(namePart, 8)
 			changed = true
+		elseif string.sub(namePart, 1, 2) == "rb" then
+			rainbow = true
+			namePart = string.sub(namePart, 3)
+			changed = true
 		elseif string.sub(namePart, 1, 5) == "shiny" then
 			shiny = true
 			namePart = string.sub(namePart, 6)
+			changed = true
+		elseif string.sub(namePart, 1, 1) == "g" then
+			golden = true
+			namePart = string.sub(namePart, 2)
 			changed = true
 		end
 	end
@@ -4164,7 +4197,7 @@ local function parseFuseQueries(query: string): any
 	for part in string.gmatch(query, "[^,]+") do
 		local baseName, count, golden, rainbow, shiny = parseFuseQuery(part)
 		if not baseName or not count then
-			return nil, "Use patterns like goldencat3, rainbowcat9"
+			return nil, "Use patterns like goldencat3, gcat3, rainbowcat9, or rbcat9"
 		end
 		table.insert(patterns, {
 			baseName = baseName,
@@ -4446,6 +4479,12 @@ local characterAddedConn = localPlayer.CharacterAdded:Connect(function()
 end)
 
 App.onCleanup(function()
+	if idleTrackingGuardConnection then
+		pcall(function()
+			idleTrackingGuardConnection:Disconnect()
+		end)
+		idleTrackingGuardConnection = nil
+	end
 	if antiAfkConnection then
 		pcall(function()
 			antiAfkConnection:Disconnect()
@@ -4463,6 +4502,7 @@ App.onCleanup(function()
 	pcall(task.cancel, zoneScanLoop)
 	pcall(task.cancel, speedKeepAliveLoop)
 	pcall(task.cancel, antiAfkFarmJumpLoop)
+	pcall(task.cancel, antiAfkKeepAliveLoop)
 	pcall(task.cancel, autoTripleCoinsLoop)
 	pcall(task.cancel, autoTripleDamageLoop)
 	pcall(task.cancel, autoClaimPlaytimeLoop)

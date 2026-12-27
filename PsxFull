@@ -873,7 +873,7 @@ local function setPetPosition(pet: Instance, targetPos: Vector3)
 
 	if pet:IsA("BasePart") then
 		local part = pet :: BasePart
-		part.Position = targetPos
+		part.CFrame = CFrame.lookAt(targetPos, targetPos + Vector3.new(0, 0, 1))
 		zeroPartVelocity(part)
 		return
 	end
@@ -882,14 +882,10 @@ local function setPetPosition(pet: Instance, targetPos: Vector3)
 		local model = pet :: Model
 		local primary = model.PrimaryPart or resolveTargetPart(model)
 		if primary then
-			local delta = targetPos - primary.Position
-			for _, desc in ipairs(model:GetDescendants()) do
-				if desc:IsA("BasePart") then
-					local bp = desc :: BasePart
-					bp.Position = bp.Position + delta
-					zeroPartVelocity(bp)
+				model:PivotTo(CFrame.lookAt(targetPos, targetPos + Vector3.new(0, 0, 1)))
+				for _, desc in ipairs(model:GetDescendants()) do
+					if desc:IsA("BasePart") then zeroPartVelocity(desc :: BasePart) end
 				end
-			end
 			return
 		end
 
@@ -897,9 +893,8 @@ local function setPetPosition(pet: Instance, targetPos: Vector3)
 			return model:GetPivot()
 		end)
 		if okPivot and typeof(currentPivot) == "CFrame" then
-			local rotOnly = currentPivot - currentPivot.Position
 			pcall(function()
-				model:PivotTo(CFrame.new(targetPos) * rotOnly)
+					model:PivotTo(CFrame.lookAt(targetPos, targetPos + Vector3.new(0, 0, 1)))
 			end)
 			return
 		end
@@ -907,13 +902,13 @@ local function setPetPosition(pet: Instance, targetPos: Vector3)
 
 	local fallbackPart = resolveTargetPart(pet)
 	if fallbackPart then
-		fallbackPart.Position = targetPos
+		fallbackPart.CFrame = CFrame.lookAt(targetPos, targetPos + Vector3.new(0, 0, 1))
 		zeroPartVelocity(fallbackPart)
 	end
 end
 
 local orbStickRecords: { [Instance]: any } = {}
-local lootbagCollisionRecords: { [Instance]: { { part: BasePart, canCollide: boolean } } } = setmetatable({}, { __mode = "k" }) :: any
+local lootbagCollisionRecords: { [Instance]: { { part: BasePart, canCollide: boolean, massless: boolean } } } = setmetatable({}, { __mode = "k" }) :: any
 local trackedOrbFolder: Instance? = nil
 local orbChildAddedConn: RBXScriptConnection? = nil
 local orbChildRemovedConn: RBXScriptConnection? = nil
@@ -1046,10 +1041,15 @@ local function disableLootbagCollision(item: Instance)
 			end
 		end
 	end
-	local records: { { part: BasePart, canCollide: boolean } } = {}
+	local records: { { part: BasePart, canCollide: boolean, massless: boolean } } = {}
 	for _, part in ipairs(parts) do
-		table.insert(records, { part = part, canCollide = part.CanCollide })
+		table.insert(records, {
+			part = part,
+			canCollide = part.CanCollide,
+			massless = part.Massless,
+		})
 		part.CanCollide = false
+		part.Massless = true
 	end
 	lootbagCollisionRecords[item] = records
 end
@@ -1060,6 +1060,7 @@ local function restoreLootbagCollisions()
 			if record.part.Parent then
 				pcall(function()
 					record.part.CanCollide = record.canCollide
+					record.part.Massless = record.massless
 				end)
 			end
 		end
@@ -1171,13 +1172,54 @@ local function isPositionInsideAreaInstance(areaInst: Instance, worldPos: Vector
 	return false
 end
 
-local function doesCoinMatchSelectedZone(coin: Instance, selectedZone: string): boolean
+local function buildZoneGeometry(areaInst: Instance): any
+	if areaInst:IsA("BasePart") then
+		return { cf = areaInst.CFrame, size = areaInst.Size }
+	end
+	if areaInst:IsA("Model") then
+		local ok, cf, size = pcall(function()
+			return (areaInst :: Model):GetBoundingBox()
+		end)
+		if ok and typeof(cf) == "CFrame" and typeof(size) == "Vector3" then
+			return { cf = cf, size = size }
+		end
+	end
+	local parts = {}
+	for _, desc in ipairs(areaInst:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			table.insert(parts, desc :: BasePart)
+		end
+	end
+	return { parts = parts }
+end
+
+local function isPositionInsideZoneGeometry(geometry: any, worldPos: Vector3): boolean
+	if geometry.cf and geometry.size then
+		local localPos = geometry.cf:PointToObjectSpace(worldPos)
+		local half = (geometry.size * 0.5) + Vector3.new(ZONE_BOUNDS_MARGIN, 64, ZONE_BOUNDS_MARGIN)
+		return math.abs(localPos.X) <= half.X
+			and math.abs(localPos.Y) <= half.Y
+			and math.abs(localPos.Z) <= half.Z
+	end
+	for _, part in ipairs(geometry.parts or {}) do
+		if part.Parent and isPositionInsidePartBounds(part, worldPos) then
+			return true
+		end
+	end
+	return false
+end
+
+local function doesCoinMatchSelectedZone(
+	coin: Instance,
+	selectedZone: string,
+	coinArea: string?,
+	zoneGeometry: any
+): boolean
 	if selectedZone == "All" or selectedZone == "" then
 		return true
 	end
 
 	local normSelected = normalizeText(selectedZone)
-	local coinArea = getCoinArea(coin)
 	if coinArea and coinArea ~= "" then
 		local normArea = normalizeText(coinArea)
 		if normArea == normSelected
@@ -1195,14 +1237,10 @@ local function doesCoinMatchSelectedZone(coin: Instance, selectedZone: string): 
 		return true
 	end
 
-	local areasFolder = getMapAreasFolder()
-	if areasFolder then
-		local zoneInst = areasFolder:FindFirstChild(selectedZone)
-		if zoneInst then
-			local coinPos = getInstancePosition(coin)
-			if coinPos and isPositionInsideAreaInstance(zoneInst, coinPos) then
-				return true
-			end
+	if zoneGeometry then
+		local coinPos = getInstancePosition(coin)
+		if coinPos and isPositionInsideZoneGeometry(zoneGeometry, coinPos) then
+			return true
 		end
 	end
 
@@ -1431,6 +1469,14 @@ local function collectFilteredCoins(itemsFolder: Instance): { Instance }
 	end
 	local selectedZone = if App.selectedZone == "Closest" then getClosestZoneName() or "All" else App.selectedZone
 	local hasTargetFilter = hasAnySelected(App.targetTypes) and App.targetTypes.Any ~= true
+	local zoneGeometry = nil
+	if selectedZone ~= "All" and selectedZone ~= "" then
+		local areasFolder = getMapAreasFolder()
+		local zoneInst = areasFolder and areasFolder:FindFirstChild(selectedZone)
+		if zoneInst then
+			zoneGeometry = buildZoneGeometry(zoneInst)
+		end
+	end
 
 	local priorityEntries: { { coin: Instance, score: number } } = {}
 	local fallbackCoinEntries: { { coin: Instance, score: number } } = {}
@@ -1443,14 +1489,14 @@ local function collectFilteredCoins(itemsFolder: Instance): { Instance }
 		end
 
 		local coinPos = getInstancePosition(coin)
+			local coinArea = getCoinArea(coin)
 		if coinPos
 			and math.abs(coinPos.X - playerPos.X) <= COIN_SCAN_HALF_EXTENT
 			and math.abs(coinPos.Z - playerPos.Z) <= COIN_SCAN_HALF_EXTENT
 			and isCoinStillValid(coin)
 			and coin:GetAttribute("ID") ~= nil
-			and doesCoinMatchSelectedZone(coin, selectedZone)
+				and doesCoinMatchSelectedZone(coin, selectedZone, coinArea, zoneGeometry)
 		then
-			local coinArea = getCoinArea(coin)
 			local canAccessArea = true
 			if coinArea and coinArea ~= "" then
 				local cachedAccess = areaAccessCache[coinArea]
@@ -1650,7 +1696,13 @@ local function trySelectCoin(coin: Instance, overridePetIds: { string }?): boole
 		if ok then
 			selectedCooldowns[coin] = now
 			local petIds = overridePetIds or getEquippedPetIds(getItemsFolder())
-			return fireJoinCoin(coin, petIds)
+			local joined = fireJoinCoin(coin, petIds)
+			if joined and App.farmingMode == "Single" and overridePetIds then
+				for _, petId in ipairs(petIds) do
+					lastSentPetTargets[petId] = coin
+				end
+			end
+			return joined
 		end
 	end
 	return false
@@ -2126,19 +2178,27 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 	-- can change between scans, which must not make a pet inherit another pet's
 	-- target.
 	for petId, pet in pairs(petsByUid) do
-		if not singlePetTargets[petId] then
-			local instanceTarget = singlePetInstanceTargets[pet]
-			if instanceTarget and instanceTarget.Parent then
-				singlePetTargets[petId] = instanceTarget
-			end
+		local instanceTarget = singlePetInstanceTargets[pet]
+		if instanceTarget and instanceTarget.Parent then
+			-- The instance-level assignment is authoritative. Pet IDs can be
+			-- reported in a different format/order on later scans.
+			singlePetTargets[petId] = instanceTarget
 		end
 	end
 
 	for _, petId in ipairs(petIds) do
 		local assigned = singlePetTargets[petId]
-		-- Keep the assignment while the coin instance still exists. Its health
-		-- can briefly reach zero before the game removes it from the folder.
+		local assignedCoinStillListed = false
 		if assigned and assigned.Parent then
+			for _, coin in ipairs(coins) do
+				if coin == assigned then
+					assignedCoinStillListed = true
+					break
+				end
+			end
+		end
+		-- Keep the assignment only while the coin remains an active farm target.
+		if assigned and assigned.Parent and assignedCoinStillListed then
 			assignedCounts[assigned] = (assignedCounts[assigned] or 0) + 1
 		else
 			singlePetTargets[petId] = nil
@@ -2158,28 +2218,18 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 
 	for _, petId in ipairs(petIds) do
 		if not singlePetTargets[petId] and #coins > 0 then
-			local playerCFrame = getPlayerCFrame()
-			local playerPos = playerCFrame and playerCFrame.Position
 			local chosen: Instance? = nil
-			local closestDistance = math.huge
+			-- `coins` is already sorted by the configured priority. Assign the
+			-- pet to the first available coin instead of re-sorting by distance.
 			for _, coin in ipairs(coins) do
-				local coinPos = getInstancePosition(coin)
 				local assignedCount = assignedCounts[coin] or 0
-				local distance = if playerPos and coinPos then (coinPos - playerPos).Magnitude else math.huge
-				if assignedCount == 0 and distance < closestDistance then
+				if assignedCount == 0 then
 					chosen = coin
-					closestDistance = distance
+					break
 				end
 			end
 			if not chosen then
-				for _, coin in ipairs(coins) do
-					local coinPos = getInstancePosition(coin)
-					local distance = if playerPos and coinPos then (coinPos - playerPos).Magnitude else math.huge
-					if distance < closestDistance then
-						chosen = coin
-						closestDistance = distance
-					end
-				end
+				chosen = coins[1]
 			end
 			if not chosen then
 				continue
@@ -3471,7 +3521,15 @@ local coinLoop = task.spawn(function()
 			for _, coin in ipairs(targets) do
 				local assignedPetIds = petIdsByCoin[coin]
 				if assignedPetIds and #assignedPetIds > 0 then
-					trySelectCoin(coin, assignedPetIds)
+						local unsentPetIds = {}
+						for _, petId in ipairs(assignedPetIds) do
+							if lastSentPetTargets[petId] ~= coin then
+								table.insert(unsentPetIds, petId)
+							end
+						end
+						if #unsentPetIds > 0 then
+							trySelectCoin(coin, unsentPetIds)
+						end
 				end
 			end
 		elseif latestTargetCoin then

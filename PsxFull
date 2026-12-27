@@ -93,14 +93,14 @@ Rayfield = rayfieldResult
 
 -- Timing & configuration constants
 local MIN_COIN_HEALTH = 0
-local COIN_INTERVAL = 0.1
-local PICKUP_INTERVAL = 0.05
+local COIN_INTERVAL = 0.2
+local PICKUP_INTERVAL = 0.2
 local ZONE_SCAN_INTERVAL = 1.5
-local SELECT_COOLDOWN = 0.1
-local JOIN_COOLDOWN = 0.1
-local PET_POSITION_INTERVAL = 0.1
+local SELECT_COOLDOWN = 0.01
+local JOIN_COOLDOWN = 0.2
+local PET_POSITION_INTERVAL = 0.15
 local ZONE_BOUNDS_MARGIN = 18
-local COIN_SCAN_HALF_EXTENT = 350
+local COIN_SCAN_HALF_EXTENT = 250
 local PROXIMITY_HATCH_RADIUS = 10
 
 local DEFAULT_WALK_SPEED = 16
@@ -133,8 +133,8 @@ local COIN_PRIORITY_RANK: { [string]: number } = {
 	["Small Chest"] = 4,
 	["Crate"] = 5,
 	["Present"] = 6,
-	["Diamond"] = 8,
-	["Coins"] = 7,
+	["Diamond"] = 7,
+	["Coins"] = 8,
 	["Cubes"] = 9,
 	["Fruits"] = 10,
 	["World Rainbow Lucky Block"] = 10,
@@ -214,13 +214,13 @@ local App = {
 	autofarmEnabled = false,
 	petInfiniteSpeedEnabled = false,
 	autoClaimPlaytimeEnabled = false,
-	autofarmSendDelay = 0.05,
+	autofarmSendDelay = 0,
 	autofarmAntiKickEnabled = false,
 	autoHatchEnabled = false,
 	proximityHatchEnabled = false,
 	eggHiderEnabled = false,
-	hatchCooldown = 0,
-	fastHatchDelay = 0,
+	hatchCooldown = 0.25,
+	fastHatchDelay = 0.12,
 	fastHatchMode = "1x",
 	fastHatchZone = "Christmas",
 	fastHatchCount = 0,
@@ -382,7 +382,6 @@ local joinPending: { [string]: boolean } = {}
 local joinQueue: { { coinId: any, key: string, petIds: { string } } } = {}
 local joinQueueRunning = false
 local latestTargetCoin: Instance? = nil
-local lastBulkTargetSentCoin: Instance? = nil
 local diamondTargetCoin: Instance? = nil
 local queuedCoins: { Instance } = {}
 local singlePetTargets: { [string]: Instance } = {}
@@ -1551,26 +1550,20 @@ local function getEquippedPetIds(itemsFolder: Instance?): { string }
 	end
 	local lib = getLibrary()
 	local petCmds = lib and lib.PetCmds
-
 	if petCmds and type(petCmds.GetEquipped) == "function" then
 		local ok, equipped = pcall(petCmds.GetEquipped)
 		if ok and type(equipped) == "table" then
-			for key, petData in pairs(equipped) do
-				if type(petData) == "table" then
-					addId(petData.uid or petData.UID or petData.id or petData.ID)
-					if not (petData.uid or petData.UID or petData.id or petData.ID) and type(key) == "string" then
-						addId(key)
-					end
+			for _, petData in ipairs(equipped) do
+				if type(petData) == "table" and petData.uid then
+					addId(petData.uid)
 				elseif type(petData) == "string" then
 					addId(petData)
-				elseif type(key) == "string" then
-					addId(key)
-				end
 			end
 		end
 	end
+	end
 
-	if itemsFolder then
+	if #ids == 0 and itemsFolder then
 		local petsFolder = itemsFolder:FindFirstChild("Pets")
 		if petsFolder then
 			for _, child in ipairs(petsFolder:GetChildren()) do
@@ -1604,7 +1597,7 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 	joinPending[key] = true
 	table.insert(joinQueue, { coinId = coinId, key = key, petIds = table.clone(petIds) })
 	if joinQueueRunning then
-		return
+		return true
 	end
 
 	joinQueueRunning = true
@@ -1614,13 +1607,11 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 			local lib = getLibrary()
 			local network = lib and lib.Network
 			local signal = lib and lib.Signal
-			task.spawn(function()
-				if network and type(network.Invoke) == "function" then
-					pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
-				elseif signal and type(signal.Fire) == "function" then
-					pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
-				end
-			end)
+			if network and type(network.Invoke) == "function" then
+				pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
+			elseif signal and type(signal.Fire) == "function" then
+				pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
+			end
 			joinCooldowns[request.key] = os.clock()
 			joinPending[request.key] = nil
 			if #joinQueue > 0 and JOIN_COOLDOWN > 0 then
@@ -1808,9 +1799,9 @@ local function resolveAutoHatchEggId(): string?
 			and (tostring(eggId) == requestedEggName or eggData.displayName == requestedEggName)
 		then
 			selectedEggId = tostring(eggId)
-			local loweredId = string.lower(selectedEggId)
+				local loweredId = string.lower(tostring(selectedEggId))
 			if string.sub(loweredId, 1, 7) == "golden " then
-				baseEggId = string.sub(selectedEggId, 8)
+					baseEggId = string.sub(tostring(selectedEggId), 8)
 			elseif eggData.isGolden ~= true then
 				baseEggId = selectedEggId
 			end
@@ -2131,6 +2122,17 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 			petsByUid[uid] = pet
 		end
 	end
+	-- Keep the assignment tied to the actual pet instance. Pet enumeration order
+	-- can change between scans, which must not make a pet inherit another pet's
+	-- target.
+	for petId, pet in pairs(petsByUid) do
+		if not singlePetTargets[petId] then
+			local instanceTarget = singlePetInstanceTargets[pet]
+			if instanceTarget and instanceTarget.Parent then
+				singlePetTargets[petId] = instanceTarget
+			end
+		end
+	end
 
 	for _, petId in ipairs(petIds) do
 		local assigned = singlePetTargets[petId]
@@ -2146,7 +2148,7 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 	for petId in pairs(singlePetTargets) do
 		local found = false
 		for _, equippedId in ipairs(petIds) do
-			if equippedId == petId then found = true break end
+				if equippedId == petId then found = true; break end
 		end
 		if not found then
 			singlePetTargets[petId] = nil
@@ -2156,22 +2158,38 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 
 	for _, petId in ipairs(petIds) do
 		if not singlePetTargets[petId] and #coins > 0 then
-			local chosen = coins[1]
-			local chosenCount = assignedCounts[chosen] or 0
+			local playerCFrame = getPlayerCFrame()
+			local playerPos = playerCFrame and playerCFrame.Position
+			local chosen: Instance? = nil
+			local closestDistance = math.huge
 			for _, coin in ipairs(coins) do
+				local coinPos = getInstancePosition(coin)
 				local assignedCount = assignedCounts[coin] or 0
-				if assignedCount < chosenCount then
+				local distance = if playerPos and coinPos then (coinPos - playerPos).Magnitude else math.huge
+				if assignedCount == 0 and distance < closestDistance then
 					chosen = coin
-					chosenCount = assignedCount
+					closestDistance = distance
 				end
+			end
+			if not chosen then
+				for _, coin in ipairs(coins) do
+					local coinPos = getInstancePosition(coin)
+					local distance = if playerPos and coinPos then (coinPos - playerPos).Magnitude else math.huge
+					if distance < closestDistance then
+						chosen = coin
+						closestDistance = distance
+					end
+				end
+			end
+			if not chosen then
+				continue
 			end
 			singlePetTargets[petId] = chosen
 			newlyAssigned[petId] = chosen
-			assignedCounts[chosen] = chosenCount + 1
+			assignedCounts[chosen] = (assignedCounts[chosen] or 0) + 1
 		end
 	end
 
-	table.clear(singlePetInstanceTargets)
 	for index, petId in ipairs(petIds) do
 		local pet = petsByUid[petId] or pets[index]
 		local coin = singlePetTargets[petId]
@@ -2332,7 +2350,7 @@ end
 local window, windowError = createWindowSafe()
 if not window then
     showStartupError(windowError or "Rayfield did not create a window")
-    return
+    return nil
 end
 local farmTab = createTabSafe(window, "Farm")
 local playerTab = createTabSafe(window, "Player")
@@ -2787,7 +2805,6 @@ if farmTab and type(farmTab.CreateToggle) == "function" then
 					App.autofarmEnabled = val == true
 					if not App.autofarmEnabled then
 						latestTargetCoin = nil
-						lastBulkTargetSentCoin = nil
 						table.clear(queuedCoins)
 						table.clear(singlePetTargets)
 						table.clear(singlePetInstanceTargets)
@@ -2832,7 +2849,7 @@ if farmTab and type(farmTab.CreateToggle) == "function" then
 			Callback = function(val: boolean)
 				if App.alive then
 					App.autofarmAntiKickEnabled = val == true
-					App.autofarmSendDelay = if val == true then 0.05 else 0
+					App.autofarmSendDelay = if val == true then 0.01 else 0
 				end
 			end,
 		})
@@ -3442,7 +3459,7 @@ local coinLoop = task.spawn(function()
 			local petIdsByCoin: { [Instance]: { string } } = {}
 			for _, petId in ipairs(equippedPetIds) do
 				local coin = singlePetTargets[petId]
-				if coin and lastSentPetTargets[petId] ~= coin then
+				if coin then
 					local assignedPetIds = petIdsByCoin[coin]
 					if not assignedPetIds then
 						assignedPetIds = {}
@@ -3451,32 +3468,10 @@ local coinLoop = task.spawn(function()
 					table.insert(assignedPetIds, petId)
 				end
 			end
-			-- Never leave an equipped pet out of the send groups.
-			if latestTargetCoin then
-				for _, petId in ipairs(equippedPetIds) do
-					if not singlePetTargets[petId] then
-						singlePetTargets[petId] = latestTargetCoin
-						local fallbackIds = petIdsByCoin[latestTargetCoin]
-						if not fallbackIds then
-							fallbackIds = {}
-							petIdsByCoin[latestTargetCoin] = fallbackIds
-						end
-						table.insert(fallbackIds, petId)
-					end
-				end
-			end
 			for _, coin in ipairs(targets) do
 				local assignedPetIds = petIdsByCoin[coin]
 				if assignedPetIds and #assignedPetIds > 0 then
-					local queued = trySelectCoin(coin, assignedPetIds)
-					if queued then
-						for _, petId in ipairs(assignedPetIds) do
-							lastSentPetTargets[petId] = coin
-						end
-					end
-					if App.autofarmSendDelay > 0 then
-						task.wait(App.autofarmSendDelay)
-					end
+					trySelectCoin(coin, assignedPetIds)
 				end
 			end
 		elseif latestTargetCoin then
@@ -3603,7 +3598,7 @@ local autoHatchLoop = task.spawn(function()
 			local targetEggId: string? = nil
 			if App.autoHatchEnabled then
 				targetEggId = App.selectedEgg
-				if normalizeText(targetEggId) == "gold snowman egg" then
+					if normalizeText(tostring(targetEggId or "")) == "gold snowman egg" then
 					targetEggId = "Golden Snowman Egg"
 				end
 				if targetEggId == "" then
@@ -3703,14 +3698,14 @@ local function repeatGoldenMachine(machineName: string): boolean
 			and localPlayer.PlayerGui:FindFirstChild("Message")
 		local messageFrame = messageGui and messageGui:FindFirstChild("Frame")
 		local yesButton = messageFrame and messageFrame:FindFirstChild("Yes")
-		local okButton = messageFrame and messageFrame:FindFirstChild("Ok")
+			local messageOkButton = messageFrame and messageFrame:FindFirstChild("Ok")
 		if messageGui and messageGui.Enabled then
 			if yesButton and yesButton.Visible then
 				fireGuiButton(yesButton)
-			elseif okButton and okButton.Visible then
-				fireGuiButton(okButton)
+				elseif messageOkButton and messageOkButton.Visible then
+					fireGuiButton(messageOkButton)
 				task.wait(0.2)
-				if not okButton.Visible then
+					if not messageOkButton.Visible then
 					break
 				end
 			end
@@ -3913,6 +3908,5 @@ App.onCleanup(function()
 	table.clear(singlePetInstanceTargets)
 	table.clear(lastSentPetTargets)
 	latestTargetCoin = nil
-	lastBulkTargetSentCoin = nil
 	diamondTargetCoin = nil
 end)

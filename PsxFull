@@ -379,7 +379,7 @@ local partCache: { [Instance]: BasePart? } = setmetatable({}, { __mode = "k" }) 
 local selectedCooldowns: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
 local joinCooldowns: { [string]: number } = {}
 local joinPending: { [string]: boolean } = {}
-local joinQueue: { { coinId: any, key: string, petIds: { string } } } = {}
+local joinQueue: { { coin: Instance, coinId: any, key: string, petIds: { string } } } = {}
 local joinQueueRunning = false
 local latestTargetCoin: Instance? = nil
 local diamondTargetCoin: Instance? = nil
@@ -1641,7 +1641,12 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 	end
 
 	joinPending[key] = true
-	table.insert(joinQueue, { coinId = coinId, key = key, petIds = table.clone(petIds) })
+	table.insert(joinQueue, {
+		coin = coin,
+		coinId = coinId,
+		key = key,
+		petIds = table.clone(petIds),
+	})
 	if joinQueueRunning then
 		return true
 	end
@@ -1653,11 +1658,17 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 			local lib = getLibrary()
 			local network = lib and lib.Network
 			local signal = lib and lib.Signal
-			if network and type(network.Invoke) == "function" then
-				pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
-			elseif signal and type(signal.Fire) == "function" then
-				pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
-			end
+				local sent = false
+				if network and type(network.Invoke) == "function" then
+					sent = pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
+				elseif signal and type(signal.Fire) == "function" then
+					sent = pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
+				end
+				if sent and request.coin.Parent then
+					for _, petId in ipairs(request.petIds) do
+						lastSentPetTargets[petId] = request.coin
+					end
+				end
 			joinCooldowns[request.key] = os.clock()
 			joinPending[request.key] = nil
 			if #joinQueue > 0 and JOIN_COOLDOWN > 0 then
@@ -1696,13 +1707,7 @@ local function trySelectCoin(coin: Instance, overridePetIds: { string }?): boole
 		if ok then
 			selectedCooldowns[coin] = now
 			local petIds = overridePetIds or getEquippedPetIds(getItemsFolder())
-			local joined = fireJoinCoin(coin, petIds)
-			if joined and App.farmingMode == "Single" and overridePetIds then
-				for _, petId in ipairs(petIds) do
-					lastSentPetTargets[petId] = coin
-				end
-			end
-			return joined
+			return fireJoinCoin(coin, petIds)
 		end
 	end
 	return false

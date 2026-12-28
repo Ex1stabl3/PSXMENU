@@ -8,6 +8,14 @@ local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local localPlayer = Players.LocalPlayer
 
+local initialPlayerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+local staleEggHatchGui = initialPlayerGui and initialPlayerGui:FindFirstChild("PSXMODDED_EggHatchResults")
+if staleEggHatchGui then
+	pcall(function()
+		staleEggHatchGui:Destroy()
+	end)
+end
+
 local idleTrackingGuardConnection: RBXScriptConnection? = nil
 
 if game.GameId == 7234649303 then
@@ -489,18 +497,13 @@ local function getBuyEggRemote(): RemoteFunction?
 	return nil
 end
 
-local hatchToastGui: ScreenGui? = nil
-local hatchToastFrame: Frame? = nil
-local hatchToastLabel: TextLabel? = nil
-local hatchToastGeneration = 0
-local hatchPetCounts: { [string]: number } = {}
-local recentHatchPetNames: { string } = {}
 local hatchHiderSignalConnections: { RBXScriptConnection } = {}
 local hatchHiderSignals: { RBXScriptSignal } = {}
 local originalOpenEggHandlers: { any } = {}
 local lastHatchResultSignature = ""
 local lastHatchResultAt = 0
 local hatchOverlayGui: ScreenGui? = nil
+local hatchOverlayFrame: Frame? = nil
 local hatchOverlayList: ScrollingFrame? = nil
 local hatchOverlayTitle: TextLabel? = nil
 local hatchOverlayFilter = "Normal"
@@ -519,88 +522,6 @@ local hatchOtherCounts: { [string]: number } = {
 	Gold = 0,
 	Rainbow = 0,
 }
-
-local function ensureHatchToast()
-	if hatchToastGui and hatchToastGui.Parent then
-		return
-	end
-	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
-	if not playerGui then
-		return
-	end
-
-	local gui = Instance.new("ScreenGui")
-	gui.Name = "PSXMODDED_HatchToast"
-	gui.ResetOnSpawn = false
-	gui.IgnoreGuiInset = true
-	gui.DisplayOrder = 10000
-
-	local frame = Instance.new("Frame")
-	frame.Name = "Toast"
-	frame.AnchorPoint = Vector2.new(0.5, 1)
-	frame.Position = UDim2.new(0.5, 0, 1, -28)
-	frame.Size = UDim2.fromOffset(440, 60)
-	frame.BackgroundColor3 = Color3.fromRGB(28, 22, 30)
-	frame.BackgroundTransparency = 0.08
-	frame.BorderSizePixel = 0
-	frame.Visible = false
-	frame.Parent = gui
-
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 14)
-	corner.Parent = frame
-
-	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(206, 79, 133)
-	stroke.Thickness = 1.25
-	stroke.Transparency = 0.12
-	stroke.Parent = frame
-
-	local label = Instance.new("TextLabel")
-	label.Name = "Message"
-	label.BackgroundTransparency = 1
-	label.Position = UDim2.fromOffset(16, 8)
-	label.Size = UDim2.new(1, -32, 1, -16)
-	label.Font = Enum.Font.GothamMedium
-	label.TextColor3 = Color3.fromRGB(255, 246, 250)
-	label.TextSize = 16
-	label.TextWrapped = true
-	label.TextXAlignment = Enum.TextXAlignment.Center
-	label.TextYAlignment = Enum.TextYAlignment.Center
-	label.Parent = frame
-
-	gui.Parent = playerGui
-	hatchToastGui = gui
-	hatchToastFrame = frame
-	hatchToastLabel = label
-end
-
-local function showHatchToast()
-	ensureHatchToast()
-	if not hatchToastFrame or not hatchToastLabel then
-		return
-	end
-
-	local lines = {}
-	for i = 1, math.min(3, #recentHatchPetNames) do
-		local petName = recentHatchPetNames[i]
-		table.insert(lines, "You Hatched " .. petName .. " " .. tostring(hatchPetCounts[petName] or 0) .. "x")
-	end
-	if #lines == 0 then
-		return
-	end
-
-	hatchToastLabel.Text = table.concat(lines, "\n")
-	hatchToastFrame.Size = UDim2.fromOffset(440, 20 + (#lines * 26))
-	hatchToastFrame.Visible = true
-	hatchToastGeneration += 1
-	local generation = hatchToastGeneration
-	task.delay(2.5, function()
-		if generation == hatchToastGeneration and hatchToastFrame then
-			hatchToastFrame.Visible = false
-		end
-	end)
-end
 
 local function getHatchVariant(result: any): string
 	if type(result) == "table" and result.r == true then
@@ -625,6 +546,11 @@ local function refreshHatchOverlay()
 	if not hatchOverlayGui or not hatchOverlayGui.Parent or not hatchOverlayList then
 		return
 	end
+	if hatchOverlayFrame then
+		local rowCount = math.max(#hatchTrackedPetOrder + 1, 1)
+		local panelHeight = math.clamp(76 + rowCount * 27 + 10, 132, 400)
+		hatchOverlayFrame.Size = UDim2.fromOffset(300, panelHeight)
+	end
 
 	local selectedCounts = hatchCountsByVariant[hatchOverlayFilter] or {}
 	for _, child in ipairs(hatchOverlayList:GetChildren()) do
@@ -635,13 +561,13 @@ local function refreshHatchOverlay()
 
 	for filterName, button in pairs(hatchOverlayButtons) do
 		button.BackgroundColor3 = if filterName == hatchOverlayFilter
-			then Color3.fromRGB(90, 55, 120)
-			else Color3.fromRGB(48, 39, 54)
+			then Color3.fromRGB(104, 49, 88)
+			else Color3.fromRGB(39, 31, 44)
 	end
 
 	if hatchOverlayTitle then
 		local eggName = if hatchTrackedEggName ~= "" then hatchTrackedEggName else "Waiting for egg"
-		hatchOverlayTitle.Text = eggName .. " | " .. hatchOverlayFilter
+		hatchOverlayTitle.Text = "Egg Hider  •  " .. eggName .. "  •  " .. hatchOverlayFilter
 	end
 
 	if #hatchTrackedPetOrder == 0 then
@@ -657,27 +583,39 @@ local function refreshHatchOverlay()
 		return
 	end
 
-	for _, petId in ipairs(hatchTrackedPetOrder) do
-		local row = Instance.new("TextLabel")
-		row.BackgroundTransparency = 1
+	local function addResultRow(text: string, textColor: Color3)
+		local row = Instance.new("Frame")
+		row.BackgroundColor3 = Color3.fromRGB(35, 28, 40)
+		row.BackgroundTransparency = 0.12
+		row.BorderSizePixel = 0
 		row.Size = UDim2.new(1, -8, 0, 25)
-		row.Font = Enum.Font.Gotham
-		row.Text = getPetDisplayName(petId) .. " : " .. tostring(selectedCounts[petId] or 0) .. " hatched"
-		row.TextColor3 = Color3.fromRGB(240, 235, 245)
-		row.TextSize = 14
-		row.TextXAlignment = Enum.TextXAlignment.Left
 		row.Parent = hatchOverlayList
+		local rowCorner = Instance.new("UICorner")
+		rowCorner.CornerRadius = UDim.new(0, 5)
+		rowCorner.Parent = row
+
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.Position = UDim2.fromOffset(9, 0)
+		label.Size = UDim2.new(1, -18, 1, 0)
+		label.Font = Enum.Font.Gotham
+		label.Text = text
+		label.TextColor3 = textColor
+		label.TextSize = 13
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.Parent = row
 	end
 
-	local other = Instance.new("TextLabel")
-	other.BackgroundTransparency = 1
-	other.Size = UDim2.new(1, -8, 0, 25)
-	other.Font = Enum.Font.Gotham
-	other.Text = "Other pets : " .. tostring(hatchOtherCounts[hatchOverlayFilter] or 0) .. " hatched"
-	other.TextColor3 = Color3.fromRGB(190, 180, 195)
-	other.TextSize = 14
-	other.TextXAlignment = Enum.TextXAlignment.Left
-	other.Parent = hatchOverlayList
+	for _, petId in ipairs(hatchTrackedPetOrder) do
+		addResultRow(
+			getPetDisplayName(petId) .. " : " .. tostring(selectedCounts[petId] or 0) .. " hatched",
+			Color3.fromRGB(240, 235, 245)
+		)
+	end
+	addResultRow(
+		"Other pets : " .. tostring(hatchOtherCounts[hatchOverlayFilter] or 0) .. " hatched",
+		Color3.fromRGB(190, 180, 195)
+	)
 end
 
 local function ensureHatchOverlay()
@@ -687,6 +625,12 @@ local function ensureHatchOverlay()
 	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
 	if not playerGui then
 		return
+	end
+	local oldGui = playerGui:FindFirstChild("PSXMODDED_EggHatchResults")
+	if oldGui then
+		pcall(function()
+			oldGui:Destroy()
+		end)
 	end
 
 	local gui = Instance.new("ScreenGui")
@@ -700,14 +644,19 @@ local function ensureHatchOverlay()
 	frame.AnchorPoint = Vector2.new(1, 1)
 	frame.Position = UDim2.new(1, -12, 1, -12)
 	frame.Size = UDim2.fromOffset(300, 400)
-	frame.BackgroundColor3 = Color3.fromRGB(25, 20, 30)
-	frame.BackgroundTransparency = 0.06
+	frame.BackgroundColor3 = Color3.fromRGB(27, 21, 31)
+	frame.BackgroundTransparency = 0.02
 	frame.BorderSizePixel = 0
 	frame.Parent = gui
 
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, 10)
 	corner.Parent = frame
+	local frameStroke = Instance.new("UIStroke")
+	frameStroke.Color = Color3.fromRGB(91, 61, 93)
+	frameStroke.Thickness = 1
+	frameStroke.Transparency = 0.2
+	frameStroke.Parent = frame
 
 	local title = Instance.new("TextLabel")
 	title.BackgroundTransparency = 1
@@ -715,7 +664,7 @@ local function ensureHatchOverlay()
 	title.Size = UDim2.new(1, -20, 0, 24)
 	title.Font = Enum.Font.GothamBold
 	title.TextColor3 = Color3.fromRGB(255, 245, 255)
-	title.TextSize = 15
+	title.TextSize = 14
 	title.TextXAlignment = Enum.TextXAlignment.Left
 	title.Parent = frame
 
@@ -729,7 +678,7 @@ local function ensureHatchOverlay()
 	for index, filterName in ipairs(filters) do
 		local button = Instance.new("TextButton")
 		button.AutoButtonColor = true
-		button.BackgroundColor3 = Color3.fromRGB(48, 39, 54)
+		button.BackgroundColor3 = Color3.fromRGB(39, 31, 44)
 		button.BorderSizePixel = 0
 		button.Size = UDim2.new(1 / 3, -4, 1, 0)
 		button.Position = UDim2.new((index - 1) / 3, index == 1 and 0 or 2, 0, 0)
@@ -741,6 +690,11 @@ local function ensureHatchOverlay()
 		local buttonCorner = Instance.new("UICorner")
 		buttonCorner.CornerRadius = UDim.new(0, 6)
 		buttonCorner.Parent = button
+		local buttonStroke = Instance.new("UIStroke")
+		buttonStroke.Color = Color3.fromRGB(83, 61, 87)
+		buttonStroke.Thickness = 1
+		buttonStroke.Transparency = 0.2
+		buttonStroke.Parent = button
 		hatchOverlayButtons[filterName] = button
 		button.Activated:Connect(function()
 			hatchOverlayFilter = filterName
@@ -752,12 +706,16 @@ local function ensureHatchOverlay()
 	list.Name = "PetResults"
 	list.Position = UDim2.fromOffset(10, 74)
 	list.Size = UDim2.new(1, -20, 1, -84)
-	list.BackgroundTransparency = 1
+	list.BackgroundColor3 = Color3.fromRGB(20, 16, 24)
+	list.BackgroundTransparency = 0.35
 	list.BorderSizePixel = 0
 	list.ScrollBarThickness = 5
 	list.CanvasSize = UDim2.new()
 	list.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	list.Parent = frame
+	local listCorner = Instance.new("UICorner")
+	listCorner.CornerRadius = UDim.new(0, 7)
+	listCorner.Parent = list
 
 	local layout = Instance.new("UIListLayout")
 	layout.Padding = UDim.new(0, 2)
@@ -766,9 +724,23 @@ local function ensureHatchOverlay()
 
 	gui.Parent = playerGui
 	hatchOverlayGui = gui
+	hatchOverlayFrame = frame
 	hatchOverlayList = list
 	hatchOverlayTitle = title
 	refreshHatchOverlay()
+end
+
+local function destroyHatchOverlay()
+	if hatchOverlayGui then
+		pcall(function()
+			hatchOverlayGui:Destroy()
+		end)
+	end
+	hatchOverlayGui = nil
+	hatchOverlayFrame = nil
+	hatchOverlayList = nil
+	hatchOverlayTitle = nil
+	table.clear(hatchOverlayButtons)
 end
 
 local function setHatchTrackedEgg(eggId: any)
@@ -837,20 +809,6 @@ local function addHatchedPets(petResults: any, eggId: any)
 	local changed = false
 	for _, result in ipairs(petResults) do
 		if type(result) == "table" and typeof(result.id) == "string" then
-			local petData = petDirectory[result.id]
-			local petName = if type(petData) == "table" then tostring(petData.name or result.id) else result.id
-			if result.dm then
-				petName = "Dark Matter " .. petName
-			elseif result.r then
-				petName = "Rainbow " .. petName
-			elseif result.g then
-				petName = "Golden " .. petName
-			end
-			if result.sh then
-				petName = "Shiny " .. petName
-			end
-
-			hatchPetCounts[petName] = (hatchPetCounts[petName] or 0) + 1
 			local variant = getHatchVariant(result)
 			if hatchTrackedPetIds[result.id] then
 				local variantCounts = hatchCountsByVariant[variant]
@@ -860,17 +818,10 @@ local function addHatchedPets(petResults: any, eggId: any)
 			else
 				hatchOtherCounts[variant] = (hatchOtherCounts[variant] or 0) + 1
 			end
-			for i = #recentHatchPetNames, 1, -1 do
-				if recentHatchPetNames[i] == petName then
-					table.remove(recentHatchPetNames, i)
-				end
-			end
-			table.insert(recentHatchPetNames, 1, petName)
 			changed = true
 		end
 	end
 	if changed then
-		showHatchToast()
 		refreshHatchOverlay()
 	end
 end
@@ -960,25 +911,7 @@ end
 
 App.onCleanup(function()
 	setEggHiderEnabled(false)
-	if hatchOverlayGui then
-		pcall(function()
-			hatchOverlayGui:Destroy()
-		end)
-		hatchOverlayGui = nil
-		hatchOverlayList = nil
-		hatchOverlayTitle = nil
-		table.clear(hatchOverlayButtons)
-	end
-	if hatchToastGui then
-		pcall(function()
-			(hatchToastGui :: ScreenGui):Destroy()
-		end)
-		hatchToastGui = nil
-		hatchToastFrame = nil
-		hatchToastLabel = nil
-	end
-	table.clear(hatchPetCounts)
-	table.clear(recentHatchPetNames)
+	destroyHatchOverlay()
 	table.clear(hatchTrackedPetIds)
 	table.clear(hatchTrackedPetOrder)
 	for _, counts in pairs(hatchCountsByVariant) do
@@ -2711,6 +2644,17 @@ if not window then
     showStartupError(windowError or "Rayfield did not create a window")
     return nil
 end
+
+local rayfieldUnload = window.Unload
+if type(rayfieldUnload) == "function" then
+	pcall(function()
+		window.Unload = function(self: any, ...: any)
+			destroyHatchOverlay()
+			return rayfieldUnload(self, ...)
+		end
+	end)
+end
+
 local farmTab = createTabSafe(window, "Farm")
 local playerTab = createTabSafe(window, "Player")
 local diamondTab: any = nil

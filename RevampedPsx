@@ -1946,6 +1946,12 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 			if sent and request.coin.Parent then
 				for _, petId in ipairs(acceptedPetIds) do
 					lastSentPetTargets[petId] = request.coin
+					if network and type(network.Fire) == "function" then
+						-- Keep the game's local pet controller in farming state. The
+						-- normal Select Coin handler does this after Join Coin; doing
+						-- it explicitly lets us avoid invoking Join Coin twice.
+						pcall(network.Fire, "Change Pet Target", petId, "Coin", request.coinId)
+					end
 				end
 			end
 			joinCooldowns[request.key] = os.clock()

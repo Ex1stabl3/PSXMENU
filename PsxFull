@@ -3096,9 +3096,8 @@ if playerTab and type(playerTab.CreateDropdown) == "function" then
 			})
 		end)
 		local fusePresetOptions = {
-			"rainbownorthpolebunny12",
-			"rainbownutcrackercat12",
-			"goldennorthpolebunny12",
+			"rbnutcracker9",
+			"rbnorthpole11",
 		}
 		local fusePresetDropdown: any = nil
 		local customFusePetName = ""

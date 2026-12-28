@@ -2374,37 +2374,11 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 
 	for _, petId in ipairs(petIds) do
 		local assigned = singlePetTargets[petId]
-		local assignedCoinStillListed = false
-		if assigned and assigned.Parent then
-			for _, coin in ipairs(coins) do
-				if coin == assigned then
-					assignedCoinStillListed = true
-					break
-				end
-			end
-		end
-		-- Coins can briefly report zero health during the final attack tick.
-		-- Hold the assignment for a short grace period before releasing it.
-		if assigned and assigned.Parent and assignedCoinStillListed then
-			local alreadyAssigned = (assignedCounts[assigned] or 0) > 0
-			local freeCoinAvailable = false
-			if alreadyAssigned then
-				for _, coin in ipairs(coins) do
-					if (assignedCounts[coin] or 0) == 0 then
-						freeCoinAvailable = true
-						break
-					end
-				end
-			end
-			if not alreadyAssigned or not freeCoinAvailable then
-				singlePetInvalidSince[petId] = nil
-				assignedCounts[assigned] = (assignedCounts[assigned] or 0) + 1
-			else
-				-- Rebalance a duplicate only when another valid coin is available.
-				singlePetTargets[petId] = nil
-				lastSentPetTargets[petId] = nil
-				singlePetInvalidSince[petId] = nil
-			end
+		-- Keep a live assignment even when movement puts the coin outside the
+		-- current scan window. Only health/deletion releases the assignment.
+		if assigned and assigned.Parent and isCoinStillValid(assigned) then
+			singlePetInvalidSince[petId] = nil
+			assignedCounts[assigned] = (assignedCounts[assigned] or 0) + 1
 		elseif assigned then
 			local invalidSince = singlePetInvalidSince[petId] or os.clock()
 			singlePetInvalidSince[petId] = invalidSince
@@ -2454,19 +2428,6 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 			singlePetTargets[petId] = chosen
 			newlyAssigned[petId] = chosen
 			assignedCounts[chosen] = (assignedCounts[chosen] or 0) + 1
-		end
-	end
-
-	-- Reconcile every pet against the current priority-sorted coin list. This
-	-- prevents stale assignments from leaving pets on lower-priority coins.
-	if #coins > 0 then
-		for index, petId in ipairs(petIds) do
-			local desiredCoin = coins[((index - 1) % #coins) + 1]
-			if singlePetTargets[petId] ~= desiredCoin then
-				singlePetTargets[petId] = desiredCoin
-				lastSentPetTargets[petId] = nil
-				singlePetInvalidSince[petId] = nil
-			end
 		end
 	end
 
@@ -3846,18 +3807,7 @@ local coinLoop = task.spawn(function()
 		local targets = collectFilteredCoins(itemsFolder)
 		queuedCoins = targets
 
-		if isCoinStillValid(latestTargetCoin) then
-			local stillInTargets = false
-			for _, candidate in ipairs(targets) do
-				if candidate == latestTargetCoin then
-					stillInTargets = true
-					break
-				end
-			end
-			if not stillInTargets then
-				latestTargetCoin = nil
-			end
-		else
+		if not isCoinStillValid(latestTargetCoin) then
 			latestTargetCoin = nil
 		end
 
@@ -3887,18 +3837,30 @@ local coinLoop = task.spawn(function()
 					table.insert(assignedPetIds, petId)
 				end
 			end
-			for _, coin in ipairs(targets) do
-				local assignedPetIds = petIdsByCoin[coin]
+			local sentCoinDispatches: { [Instance]: boolean } = {}
+			local function dispatchAssignedPets(coin: Instance, assignedPetIds: { string }?)
+				if not assignedPetIds or #assignedPetIds == 0 then
+					return
+				end
 				if assignedPetIds and #assignedPetIds > 0 then
-						local unsentPetIds = {}
-						for _, petId in ipairs(assignedPetIds) do
-							if lastSentPetTargets[petId] ~= coin then
-								table.insert(unsentPetIds, petId)
-							end
+					local unsentPetIds = {}
+					for _, petId in ipairs(assignedPetIds) do
+						if lastSentPetTargets[petId] ~= coin then
+							table.insert(unsentPetIds, petId)
 						end
-						if #unsentPetIds > 0 then
-							trySelectCoin(coin, unsentPetIds)
-						end
+					end
+					if #unsentPetIds > 0 then
+						trySelectCoin(coin, unsentPetIds)
+					end
+				end
+				sentCoinDispatches[coin] = true
+			end
+			for _, coin in ipairs(targets) do
+				dispatchAssignedPets(coin, petIdsByCoin[coin])
+			end
+			for coin, assignedPetIds in pairs(petIdsByCoin) do
+				if not sentCoinDispatches[coin] then
+					dispatchAssignedPets(coin, assignedPetIds)
 				end
 			end
 		elseif latestTargetCoin then

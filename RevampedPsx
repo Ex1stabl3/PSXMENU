@@ -79,12 +79,53 @@ local function showStartupError(message)
     end)
 end
 
+local function fetchHttpText(url: string): (string?, string?)
+	local directOk, directResult = pcall(function()
+		return game:HttpGet(url)
+	end)
+	if directOk and type(directResult) == "string" and directResult ~= "" then
+		return directResult, nil
+	end
+
+	local requestFunction: any = nil
+	if type(request) == "function" then
+		requestFunction = request
+	elseif type(http_request) == "function" then
+		requestFunction = http_request
+	elseif type(syn) == "table" and type(syn.request) == "function" then
+		requestFunction = syn.request
+	end
+	if not requestFunction then
+		return nil, tostring(directResult or "No HTTP request function is available")
+	end
+
+	local requestOk, response = pcall(requestFunction, {
+		Url = url,
+		Method = "GET",
+	})
+	if not requestOk or type(response) ~= "table" then
+		return nil, tostring(response or "HTTP request failed")
+	end
+	local statusCode = tonumber(response.StatusCode)
+	if statusCode and (statusCode < 200 or statusCode >= 300) then
+		return nil, "HTTP " .. tostring(statusCode)
+	end
+	if type(response.Body) ~= "string" or response.Body == "" then
+		return nil, "HTTP response body was empty"
+	end
+	return response.Body, nil
+end
+
 local rayfieldOk, rayfieldResult = pcall(function()
-    if type(loadstring) ~= "function" then
-        error("executor loadstring is unavailable")
+    local compileChunk = loadstring or load
+    if type(compileChunk) ~= "function" then
+        error("executor has no loadstring/load compiler")
     end
-    local source = game:HttpGet("https://sirius.menu/gen2")
-    local loader, compileError = loadstring(source)
+    local source, fetchError = fetchHttpText("https://sirius.menu/gen2")
+    if not source then
+        error("Rayfield download failed: " .. tostring(fetchError))
+    end
+    local loader, compileError = compileChunk(source)
     if type(loader) ~= "function" then
         error("Rayfield compile failed: " .. tostring(compileError))
     end

@@ -5,7 +5,10 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Lighting = game:GetService("Lighting")
 local VirtualUser = game:GetService("VirtualUser")
 local UserInputService = game:GetService("UserInputService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualInputManager: any = nil
+pcall(function()
+	VirtualInputManager = game:GetService("VirtualInputManager")
+end)
 local localPlayer = Players.LocalPlayer
 
 local initialPlayerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
@@ -413,14 +416,16 @@ local function sendAntiAfkActivity()
 		VirtualUser:CaptureController()
 		VirtualUser:ClickButton2(Vector2.new())
 	end)
-	pcall(function()
-		local mousePosition = UserInputService:GetMouseLocation()
-		VirtualInputManager:SendMouseMoveEvent(mousePosition.X, mousePosition.Y, game)
-	end)
-	pcall(function()
-		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
-	end)
+	if VirtualInputManager then
+		pcall(function()
+			local mousePosition = UserInputService:GetMouseLocation()
+			VirtualInputManager:SendMouseMoveEvent(mousePosition.X, mousePosition.Y, game)
+		end)
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+		end)
+	end
 end
 
 local validCoinTypeSet: { [string]: boolean } = {}

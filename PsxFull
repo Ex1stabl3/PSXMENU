@@ -410,8 +410,8 @@ local function sendAntiAfkActivity()
 		VirtualInputManager:SendMouseMoveEvent(mousePosition.X, mousePosition.Y, game)
 	end)
 	pcall(function()
-		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F13, false, game)
-		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F13, false, game)
+		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
 	end)
 end
 
@@ -3819,16 +3819,16 @@ end)
 
 local antiAfkFarmJumpLoop = task.spawn(function()
 	while App.alive do
-		task.wait(2)
-		if not App.alive or not App.antiAfkEnabled or not App.autofarmEnabled then
+		task.wait(30)
+		if not App.alive or not App.antiAfkEnabled then
 			continue
 		end
 		local humanoid = getHumanoid()
 		if humanoid then
 			pcall(function()
 				humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+				humanoid.Jump = true
 			end)
-			humanoid.Jump = true
 		end
 	end
 end)

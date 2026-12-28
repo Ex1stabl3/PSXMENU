@@ -1866,6 +1866,50 @@ local function getEquippedPetIds(itemsFolder: Instance?): { string }
 	return ids
 end
 
+local function invokeGameSelectCoin(coin: Instance, petIds: { string }): boolean
+	local lib = getLibrary()
+	local signalApi = lib and lib.Signal
+	if not signalApi or type(signalApi.Fired) ~= "function" then
+		return false
+	end
+
+	local signalOk, selectSignal = pcall(signalApi.Fired, "Select Coin")
+	if not signalOk or typeof(selectSignal) ~= "RBXScriptSignal" then
+		return false
+	end
+
+	local allowedPetIds: { [string]: boolean } = {}
+	for _, petId in ipairs(petIds) do
+		allowedPetIds[petId] = true
+	end
+
+	-- Pets' own Select Coin handler accepts a whitelist as its third
+	-- argument. Calling that handler preserves the game's local farming state
+	-- while still limiting the Join Coin request to our assignment.
+	if type(getconnections) == "function" then
+		local connectionsOk, connections = pcall(getconnections, selectSignal)
+		if connectionsOk and type(connections) == "table" then
+			for _, connection in ipairs(connections) do
+				local callback = connection.Function
+				if type(callback) == "function" then
+					local callbackOk = pcall(callback, coin, false, allowedPetIds)
+					if callbackOk then
+						return true
+					end
+				end
+			end
+		end
+	end
+
+	-- Fallback for environments that do not expose getconnections. The
+	-- built-in signal still performs the normal game join, but cannot receive
+	-- the whitelist through Signal.Fire.
+	if type(signalApi.Fire) == "function" then
+		return pcall(signalApi.Fire, "Select Coin", coin)
+	end
+	return false
+end
+
 local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 	if #petIds == 0 then
 		return false
@@ -1914,43 +1958,18 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 	task.spawn(function()
 		while App.alive and #joinQueue > 0 do
 			local request = table.remove(joinQueue, 1)
-			local lib = getLibrary()
-			local network = lib and lib.Network
 			local requestPetIds: { string } = {}
 			for _, petId in ipairs(request.petIds) do
 				if App.farmingMode ~= "Single" or singlePetTargets[petId] == request.coin then
 					table.insert(requestPetIds, petId)
 				end
 			end
-			local acceptedPetIds: { string } = {}
-			local sent = false
-			if #requestPetIds > 0 and request.coin.Parent and network and type(network.Invoke) == "function" then
-				local invokeOk, response = pcall(network.Invoke, "Join Coin", request.coinId, requestPetIds)
-				if invokeOk and type(response) == "table" then
-					-- Join Coin returns one boolean result per pet. Only record pets
-					-- that the server explicitly accepted; rejected pets remain
-					-- eligible for the next scan.
-					for _, petId in ipairs(requestPetIds) do
-						if response[petId] == true then
-							table.insert(acceptedPetIds, petId)
-						end
-					end
-					sent = #acceptedPetIds > 0
-				elseif invokeOk and response ~= false then
-					-- Keep compatibility with executors/game revisions that return
-					-- a simple success value instead of the per-pet result table.
-					acceptedPetIds = table.clone(requestPetIds)
-					sent = true
-				end
-			end
+			local sent = #requestPetIds > 0
 			if sent and request.coin.Parent then
-				for _, petId in ipairs(acceptedPetIds) do
-					lastSentPetTargets[petId] = request.coin
-					if network and type(network.Fire) == "function" then
-						-- Keep the game's local pet controller in farming state. The
-						-- normal Select Coin handler does this after Join Coin; doing
-						-- it explicitly lets us avoid invoking Join Coin twice.
-						pcall(network.Fire, "Change Pet Target", petId, "Coin", request.coinId)
+				sent = invokeGameSelectCoin(request.coin, requestPetIds)
+				if sent then
+					for _, petId in ipairs(requestPetIds) do
+						lastSentPetTargets[petId] = request.coin
 					end
 				end
 			end

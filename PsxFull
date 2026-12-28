@@ -4666,3 +4666,4 @@ App.onCleanup(function()
 	latestTargetCoin = nil
 	diamondTargetCoin = nil
 end)
+

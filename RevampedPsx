@@ -147,7 +147,6 @@ local COIN_INTERVAL = 0.2
 local PICKUP_INTERVAL = 0.2
 local ZONE_SCAN_INTERVAL = 1.5
 local SELECT_COOLDOWN = 0.01
-local JOIN_SELECT_DELAY = 0.12
 local JOIN_COOLDOWN = 0.12
 local SINGLE_REASSIGN_DELAY = 0.1
 local PET_POSITION_INTERVAL = 0.15
@@ -437,6 +436,7 @@ local partCache: { [Instance]: BasePart? } = setmetatable({}, { __mode = "k" }) 
 local selectedCooldowns: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
 local joinCooldowns: { [string]: number } = {}
 local joinPending: { [string]: boolean } = {}
+local joinPetPending: { [string]: boolean } = {}
 local joinQueue: { { coin: Instance, coinId: any, key: string, petIds: { string } } } = {}
 local joinQueueRunning = false
 local latestTargetCoin: Instance? = nil
@@ -1678,7 +1678,7 @@ local function getClosestZoneName(): string?
 	return closestName
 end
 
-local function collectFilteredCoins(itemsFolder: Instance): { Instance }
+local function collectFilteredCoins(itemsFolder: Instance, includeSingleFallbacks: boolean?): { Instance }
 	local coinsFolder = itemsFolder:FindFirstChild("Coins")
 	if not coinsFolder then
 		return {}
@@ -1753,6 +1753,26 @@ local function collectFilteredCoins(itemsFolder: Instance): { Instance }
 	table.sort(chosen, function(a, b)
 		return a.score < b.score
 	end)
+
+	-- Single mode must give every pet a different coin whenever enough coins
+	-- exist. Keep the requested coin types first, then append nearby valid
+	-- coins as fallbacks instead of stacking extra pets on the first target.
+	if hasTargetFilter and includeSingleFallbacks == true then
+		local selectedEntries: { [Instance]: boolean } = {}
+		for _, entry in ipairs(chosen) do
+			selectedEntries[entry.coin] = true
+		end
+		local fallbackEntries = table.clone(unfilteredEntries)
+		table.sort(fallbackEntries, function(a, b)
+			return a.score < b.score
+		end)
+		for _, entry in ipairs(fallbackEntries) do
+			if not selectedEntries[entry.coin] then
+				table.insert(chosen, entry)
+				selectedEntries[entry.coin] = true
+			end
+		end
+	end
 
 	local sortedCoins: { Instance } = {}
 	for _, entry in ipairs(chosen) do
@@ -1862,12 +1882,29 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 		return false
 	end
 
+	-- The queue is throttled per coin, but a scan can produce requests for
+	-- several coins before the first request finishes. Never put the same pet
+	-- in more than one in-flight request, and do not re-join a coin the pet is
+	-- already recorded as attacking.
+	local availablePetIds: { string } = {}
+	for _, petId in ipairs(petIds) do
+		if not joinPetPending[petId] and lastSentPetTargets[petId] ~= coin then
+			table.insert(availablePetIds, petId)
+		end
+	end
+	if #availablePetIds == 0 then
+		return false
+	end
+
 	joinPending[key] = true
+	for _, petId in ipairs(availablePetIds) do
+		joinPetPending[petId] = true
+	end
 	table.insert(joinQueue, {
 		coin = coin,
 		coinId = coinId,
 		key = key,
-		petIds = table.clone(petIds),
+		petIds = availablePetIds,
 	})
 	if joinQueueRunning then
 		return true
@@ -1879,32 +1916,43 @@ local function fireJoinCoin(coin: Instance, petIds: { string }): boolean
 			local request = table.remove(joinQueue, 1)
 			local lib = getLibrary()
 			local network = lib and lib.Network
-			local signal = lib and lib.Signal
-				local sent = false
-				if signal and type(signal.Fire) == "function" then
-					pcall(signal.Fire, "Select Coin", request.coin)
-					task.wait(JOIN_SELECT_DELAY)
+			local requestPetIds: { string } = {}
+			for _, petId in ipairs(request.petIds) do
+				if App.farmingMode ~= "Single" or singlePetTargets[petId] == request.coin then
+					table.insert(requestPetIds, petId)
 				end
-				if network and type(network.Invoke) == "function" then
-					local invokeOk, response = pcall(network.Invoke, "Join Coin", request.coinId, request.petIds)
-					sent = invokeOk and response ~= false
-					if type(response) == "table" then
-						if response.success == false or response.Success == false
-							or response.ok == false or response.Ok == false
-						then
-							sent = false
+			end
+			local acceptedPetIds: { string } = {}
+			local sent = false
+			if #requestPetIds > 0 and request.coin.Parent and network and type(network.Invoke) == "function" then
+				local invokeOk, response = pcall(network.Invoke, "Join Coin", request.coinId, requestPetIds)
+				if invokeOk and type(response) == "table" then
+					-- Join Coin returns one boolean result per pet. Only record pets
+					-- that the server explicitly accepted; rejected pets remain
+					-- eligible for the next scan.
+					for _, petId in ipairs(requestPetIds) do
+						if response[petId] == true then
+							table.insert(acceptedPetIds, petId)
 						end
 					end
-				elseif signal and type(signal.Fire) == "function" then
-					sent = pcall(signal.Fire, "Join Coin", request.coinId, request.petIds)
+					sent = #acceptedPetIds > 0
+				elseif invokeOk and response ~= false then
+					-- Keep compatibility with executors/game revisions that return
+					-- a simple success value instead of the per-pet result table.
+					acceptedPetIds = table.clone(requestPetIds)
+					sent = true
 				end
-				if sent and request.coin.Parent then
-					for _, petId in ipairs(request.petIds) do
-						lastSentPetTargets[petId] = request.coin
-					end
+			end
+			if sent and request.coin.Parent then
+				for _, petId in ipairs(acceptedPetIds) do
+					lastSentPetTargets[petId] = request.coin
 				end
+			end
 			joinCooldowns[request.key] = os.clock()
 			joinPending[request.key] = nil
+			for _, petId in ipairs(request.petIds) do
+				joinPetPending[petId] = nil
+			end
 			if #joinQueue > 0 and JOIN_COOLDOWN > 0 then
 				task.wait(JOIN_COOLDOWN)
 			end
@@ -2464,9 +2512,6 @@ local function syncSinglePetTargets(petIds: { string }, coins: { Instance }, ite
 					chosen = coin
 					break
 				end
-			end
-			if not chosen then
-				chosen = coins[1]
 			end
 			if not chosen then
 				continue
@@ -3850,7 +3895,7 @@ local coinLoop = task.spawn(function()
 			continue
 		end
 
-		local targets = collectFilteredCoins(itemsFolder)
+		local targets = collectFilteredCoins(itemsFolder, App.farmingMode == "Single")
 		queuedCoins = targets
 
 		if not isCoinStillValid(latestTargetCoin) then
@@ -4703,6 +4748,9 @@ App.onCleanup(function()
 	table.clear(partCache)
 	table.clear(selectedCooldowns)
 	table.clear(joinCooldowns)
+	table.clear(joinPending)
+	table.clear(joinPetPending)
+	table.clear(joinQueue)
 	table.clear(App.targetTypes)
 	table.clear(queuedCoins)
 	table.clear(singlePetTargets)

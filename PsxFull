@@ -500,6 +500,25 @@ local hatchHiderSignals: { RBXScriptSignal } = {}
 local originalOpenEggHandlers: { any } = {}
 local lastHatchResultSignature = ""
 local lastHatchResultAt = 0
+local hatchOverlayGui: ScreenGui? = nil
+local hatchOverlayList: ScrollingFrame? = nil
+local hatchOverlayTitle: TextLabel? = nil
+local hatchOverlayFilter = "Normal"
+local hatchOverlayButtons: { [string]: TextButton } = {}
+local hatchTrackedEggId = ""
+local hatchTrackedEggName = ""
+local hatchTrackedPetIds: { [string]: boolean } = {}
+local hatchTrackedPetOrder: { string } = {}
+local hatchCountsByVariant: { [string]: { [string]: number } } = {
+	Normal = {},
+	Gold = {},
+	Rainbow = {},
+}
+local hatchOtherCounts: { [string]: number } = {
+	Normal = 0,
+	Gold = 0,
+	Rainbow = 0,
+}
 
 local function ensureHatchToast()
 	if hatchToastGui and hatchToastGui.Parent then
@@ -583,12 +602,217 @@ local function showHatchToast()
 	end)
 end
 
+local function getHatchVariant(result: any): string
+	if type(result) == "table" and result.r == true then
+		return "Rainbow"
+	elseif type(result) == "table" and result.g == true then
+		return "Gold"
+	end
+	return "Normal"
+end
+
+local function getPetDisplayName(petId: string): string
+	local lib = getLibrary()
+	local petDirectory = lib and lib.Directory and lib.Directory.Pets
+	local petData = type(petDirectory) == "table" and petDirectory[petId]
+	if type(petData) == "table" then
+		return tostring(petData.name or petData.displayName or petId)
+	end
+	return petId
+end
+
+local function refreshHatchOverlay()
+	if not hatchOverlayGui or not hatchOverlayGui.Parent or not hatchOverlayList then
+		return
+	end
+
+	local selectedCounts = hatchCountsByVariant[hatchOverlayFilter] or {}
+	for _, child in ipairs(hatchOverlayList:GetChildren()) do
+		if not child:IsA("UIListLayout") then
+			child:Destroy()
+		end
+	end
+
+	for filterName, button in pairs(hatchOverlayButtons) do
+		button.BackgroundColor3 = if filterName == hatchOverlayFilter
+			then Color3.fromRGB(90, 55, 120)
+			else Color3.fromRGB(48, 39, 54)
+	end
+
+	if hatchOverlayTitle then
+		local eggName = if hatchTrackedEggName ~= "" then hatchTrackedEggName else "Waiting for egg"
+		hatchOverlayTitle.Text = eggName .. " | " .. hatchOverlayFilter
+	end
+
+	if #hatchTrackedPetOrder == 0 then
+		local empty = Instance.new("TextLabel")
+		empty.BackgroundTransparency = 1
+		empty.Size = UDim2.new(1, -8, 0, 28)
+		empty.Font = Enum.Font.Gotham
+		empty.Text = "Waiting for hatch results..."
+		empty.TextColor3 = Color3.fromRGB(190, 180, 195)
+		empty.TextSize = 14
+		empty.TextXAlignment = Enum.TextXAlignment.Left
+		empty.Parent = hatchOverlayList
+		return
+	end
+
+	for _, petId in ipairs(hatchTrackedPetOrder) do
+		local row = Instance.new("TextLabel")
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, -8, 0, 25)
+		row.Font = Enum.Font.Gotham
+		row.Text = getPetDisplayName(petId) .. " : " .. tostring(selectedCounts[petId] or 0) .. " hatched"
+		row.TextColor3 = Color3.fromRGB(240, 235, 245)
+		row.TextSize = 14
+		row.TextXAlignment = Enum.TextXAlignment.Left
+		row.Parent = hatchOverlayList
+	end
+
+	local other = Instance.new("TextLabel")
+	other.BackgroundTransparency = 1
+	other.Size = UDim2.new(1, -8, 0, 25)
+	other.Font = Enum.Font.Gotham
+	other.Text = "Other pets : " .. tostring(hatchOtherCounts[hatchOverlayFilter] or 0) .. " hatched"
+	other.TextColor3 = Color3.fromRGB(190, 180, 195)
+	other.TextSize = 14
+	other.TextXAlignment = Enum.TextXAlignment.Left
+	other.Parent = hatchOverlayList
+end
+
+local function ensureHatchOverlay()
+	if hatchOverlayGui and hatchOverlayGui.Parent then
+		return
+	end
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then
+		return
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PSXMODDED_EggHatchResults"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 10001
+
+	local frame = Instance.new("Frame")
+	frame.Name = "Results"
+	frame.AnchorPoint = Vector2.new(1, 1)
+	frame.Position = UDim2.new(1, -12, 1, -12)
+	frame.Size = UDim2.fromOffset(300, 400)
+	frame.BackgroundColor3 = Color3.fromRGB(25, 20, 30)
+	frame.BackgroundTransparency = 0.06
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = frame
+
+	local title = Instance.new("TextLabel")
+	title.BackgroundTransparency = 1
+	title.Position = UDim2.fromOffset(10, 8)
+	title.Size = UDim2.new(1, -20, 0, 24)
+	title.Font = Enum.Font.GothamBold
+	title.TextColor3 = Color3.fromRGB(255, 245, 255)
+	title.TextSize = 15
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = frame
+
+	local buttonsFrame = Instance.new("Frame")
+	buttonsFrame.BackgroundTransparency = 1
+	buttonsFrame.Position = UDim2.fromOffset(8, 38)
+	buttonsFrame.Size = UDim2.new(1, -16, 0, 28)
+	buttonsFrame.Parent = frame
+
+	local filters = { "Normal", "Gold", "Rainbow" }
+	for index, filterName in ipairs(filters) do
+		local button = Instance.new("TextButton")
+		button.AutoButtonColor = true
+		button.BackgroundColor3 = Color3.fromRGB(48, 39, 54)
+		button.BorderSizePixel = 0
+		button.Size = UDim2.new(1 / 3, -4, 1, 0)
+		button.Position = UDim2.new((index - 1) / 3, index == 1 and 0 or 2, 0, 0)
+		button.Font = Enum.Font.GothamMedium
+		button.Text = filterName
+		button.TextColor3 = Color3.fromRGB(240, 235, 245)
+		button.TextSize = 13
+		button.Parent = buttonsFrame
+		local buttonCorner = Instance.new("UICorner")
+		buttonCorner.CornerRadius = UDim.new(0, 6)
+		buttonCorner.Parent = button
+		hatchOverlayButtons[filterName] = button
+		button.Activated:Connect(function()
+			hatchOverlayFilter = filterName
+			refreshHatchOverlay()
+		end)
+	end
+
+	local list = Instance.new("ScrollingFrame")
+	list.Name = "PetResults"
+	list.Position = UDim2.fromOffset(10, 74)
+	list.Size = UDim2.new(1, -20, 1, -84)
+	list.BackgroundTransparency = 1
+	list.BorderSizePixel = 0
+	list.ScrollBarThickness = 5
+	list.CanvasSize = UDim2.new()
+	list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	list.Parent = frame
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 2)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = list
+
+	gui.Parent = playerGui
+	hatchOverlayGui = gui
+	hatchOverlayList = list
+	hatchOverlayTitle = title
+	refreshHatchOverlay()
+end
+
+local function setHatchTrackedEgg(eggId: any)
+	local id = tostring(eggId or "")
+	if id == "" or id == hatchTrackedEggId then
+		return
+	end
+	local lib = getLibrary()
+	local eggDirectory = lib and lib.Directory and lib.Directory.Eggs
+	local eggData = type(eggDirectory) == "table" and eggDirectory[id]
+	if type(eggData) ~= "table" then
+		return
+	end
+
+	hatchTrackedEggId = id
+	hatchTrackedEggName = tostring(eggData.displayName or id)
+	table.clear(hatchTrackedPetIds)
+	table.clear(hatchTrackedPetOrder)
+	for _, counts in pairs(hatchCountsByVariant) do
+		table.clear(counts)
+	end
+	for variantName in pairs(hatchOtherCounts) do
+		hatchOtherCounts[variantName] = 0
+	end
+
+	if type(eggData.drops) == "table" then
+		for _, drop in ipairs(eggData.drops) do
+			local petId = if type(drop) == "table" then tostring(drop[1] or drop.id or "") else ""
+			if petId ~= "" and not hatchTrackedPetIds[petId] then
+				hatchTrackedPetIds[petId] = true
+				table.insert(hatchTrackedPetOrder, petId)
+			end
+		end
+	end
+	refreshHatchOverlay()
+end
+
 local function addHatchedPets(petResults: any, eggId: any)
 	local lib = getLibrary()
 	local petDirectory = lib and lib.Directory and lib.Directory.Pets
 	if type(petResults) ~= "table" or type(petDirectory) ~= "table" then
 		return
 	end
+	setHatchTrackedEgg(eggId)
 
 	local signatureParts = { tostring(eggId or "") }
 	for _, result in ipairs(petResults) do
@@ -627,6 +851,15 @@ local function addHatchedPets(petResults: any, eggId: any)
 			end
 
 			hatchPetCounts[petName] = (hatchPetCounts[petName] or 0) + 1
+			local variant = getHatchVariant(result)
+			if hatchTrackedPetIds[result.id] then
+				local variantCounts = hatchCountsByVariant[variant]
+				if variantCounts then
+					variantCounts[result.id] = (variantCounts[result.id] or 0) + 1
+				end
+			else
+				hatchOtherCounts[variant] = (hatchOtherCounts[variant] or 0) + 1
+			end
 			for i = #recentHatchPetNames, 1, -1 do
 				if recentHatchPetNames[i] == petName then
 					table.remove(recentHatchPetNames, i)
@@ -638,12 +871,17 @@ local function addHatchedPets(petResults: any, eggId: any)
 	end
 	if changed then
 		showHatchToast()
+		refreshHatchOverlay()
 	end
 end
 
 local function setEggHiderEnabled(enabled: boolean)
 	App.eggHiderEnabled = enabled == true
 	if App.eggHiderEnabled then
+		ensureHatchOverlay()
+		if hatchOverlayGui then
+			hatchOverlayGui.Enabled = true
+		end
 		if #hatchHiderSignalConnections > 0 then
 			return
 		end
@@ -698,6 +936,9 @@ local function setEggHiderEnabled(enabled: boolean)
 		return
 	end
 
+	if hatchOverlayGui then
+		hatchOverlayGui.Enabled = false
+	end
 	for _, connection in ipairs(hatchHiderSignalConnections) do
 		pcall(function()
 			connection:Disconnect()
@@ -719,6 +960,15 @@ end
 
 App.onCleanup(function()
 	setEggHiderEnabled(false)
+	if hatchOverlayGui then
+		pcall(function()
+			hatchOverlayGui:Destroy()
+		end)
+		hatchOverlayGui = nil
+		hatchOverlayList = nil
+		hatchOverlayTitle = nil
+		table.clear(hatchOverlayButtons)
+	end
 	if hatchToastGui then
 		pcall(function()
 			(hatchToastGui :: ScreenGui):Destroy()
@@ -729,6 +979,14 @@ App.onCleanup(function()
 	end
 	table.clear(hatchPetCounts)
 	table.clear(recentHatchPetNames)
+	table.clear(hatchTrackedPetIds)
+	table.clear(hatchTrackedPetOrder)
+	for _, counts in pairs(hatchCountsByVariant) do
+		table.clear(counts)
+	end
+	for variantName in pairs(hatchOtherCounts) do
+		hatchOtherCounts[variantName] = 0
+	end
 end)
 
 local function isLibraryReady(): boolean
@@ -2011,6 +2269,7 @@ local function requestHatch(eggId: string): boolean
 	if isInventoryFull() then
 		return false
 	end
+	setHatchTrackedEgg(eggId)
 
 	local isAlternateVersion = isAlternateThingsVersion()
 	local ok, bought, response
@@ -3102,17 +3361,6 @@ if playerTab and type(playerTab.CreateDropdown) == "function" then
 		local fusePresetDropdown: any = nil
 		local customFusePetName = ""
 		local customFuseCount = "12"
-		local customFuseVariant = "Normal"
-		local fuseVariantPrefixes = {
-			Normal = "",
-			Golden = "golden",
-			Rainbow = "rainbow",
-			Shiny = "shiny",
-			["Golden Shiny"] = "goldenshiny",
-			["Golden Rainbow"] = "goldenrainbow",
-			["Rainbow Shiny"] = "rainbowshiny",
-			["Golden Rainbow Shiny"] = "goldenrainbowshiny",
-		}
 
 		if type(petsTab.CreateDropdown) == "function" then
 			pcall(function()
@@ -3138,7 +3386,7 @@ if playerTab and type(playerTab.CreateDropdown) == "function" then
 				petsTab:CreateInput({
 					Name = "Custom Pet Name",
 					Flag = "Pets_CustomFusePet",
-					PlaceholderText = "nutcrackercat",
+					PlaceholderText = "rbnutcracker",
 					RemoveTextAfterFocusLost = false,
 					Callback = function(value: string)
 						customFusePetName = tostring(value or "")
@@ -3158,23 +3406,6 @@ if playerTab and type(playerTab.CreateDropdown) == "function" then
 			end)
 		end
 
-		if type(petsTab.CreateDropdown) == "function" then
-			pcall(function()
-				petsTab:CreateDropdown({
-					Name = "Custom Fuse Variant",
-					Flag = "Pets_CustomFuseVariant",
-					Options = { "Normal", "Golden", "Rainbow", "Shiny", "Golden Shiny", "Golden Rainbow", "Rainbow Shiny", "Golden Rainbow Shiny" },
-					CurrentOption = { "Normal" },
-					MultipleOptions = false,
-					Callback = function(option: any)
-						customFuseVariant = if typeof(option) == "table"
-							then tostring(option[1] or "Normal")
-							else tostring(option or "Normal")
-					end,
-				})
-			end)
-		end
-
 		if type(petsTab.CreateButton) == "function" then
 			pcall(function()
 				petsTab:CreateButton({
@@ -3182,12 +3413,11 @@ if playerTab and type(playerTab.CreateDropdown) == "function" then
 					Callback = function()
 						local name = normalizeFuseName(customFusePetName)
 						local count = tonumber(customFuseCount)
-						local prefix = fuseVariantPrefixes[customFuseVariant] or ""
 						if name == "" or not count or count < 3 then
 							warn("Auto Fuse: enter a pet name and a count of at least 3")
 							return
 						end
-						local preset = prefix .. name .. tostring(math.floor(count))
+						local preset = name .. tostring(math.floor(count))
 						local exists = false
 						for _, option in ipairs(fusePresetOptions) do
 							if option == preset then exists = true break end
@@ -3873,6 +4103,7 @@ local autoHatchLoop = task.spawn(function()
 				end
 			end
 			if targetEggId then
+				setHatchTrackedEgg(targetEggId)
 				local eggToHatch = targetEggId
 				task.spawn(function()
 					local network = ReplicatedStorage:FindFirstChild("Network")
@@ -3899,6 +4130,7 @@ local autoHatchLoop = task.spawn(function()
 		end
 
 		if targetEggId and proximityOnlyVersion then
+			setHatchTrackedEgg(targetEggId)
 			local hatchRemote = getBuyEggRemote()
 			if hatchRemote and alternateHatchesInFlight < 4 then
 				local eggId = targetEggId

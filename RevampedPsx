@@ -15,7 +15,7 @@ local initialPlayerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
 local staleEggHatchGui = initialPlayerGui and initialPlayerGui:FindFirstChild("PSXMODDED_EggHatchResults")
 if staleEggHatchGui then
 	pcall(function()
-		staleEggHatchGui:Destroy()
+		staleEggHatchGui.Parent = nil
 	end)
 end
 
@@ -634,7 +634,7 @@ local function ensureHatchOverlay()
 	local oldGui = playerGui:FindFirstChild("PSXMODDED_EggHatchResults")
 	if oldGui then
 		pcall(function()
-			oldGui:Destroy()
+			oldGui.Parent = nil
 		end)
 	end
 
@@ -738,7 +738,7 @@ end
 local function destroyHatchOverlay()
 	if hatchOverlayGui then
 		pcall(function()
-			hatchOverlayGui:Destroy()
+			hatchOverlayGui.Parent = nil
 		end)
 	end
 	hatchOverlayGui = nil

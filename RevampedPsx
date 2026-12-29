@@ -554,6 +554,9 @@ end
 local hatchHiderSignalConnections: { RBXScriptConnection } = {}
 local hatchHiderSignals: { RBXScriptSignal } = {}
 local originalOpenEggHandlers: { any } = {}
+local eggHiderVisualConnection: RBXScriptConnection? = nil
+local eggHiderOriginalVisualState: { [Instance]: any } = setmetatable({}, { __mode = "k" }) :: any
+local lastEggHiderVisualScanAt = 0
 local lastHatchResultSignature = ""
 local lastHatchResultAt = 0
 local hatchOverlayGui: ScreenGui? = nil
@@ -880,12 +883,109 @@ local function addHatchedPets(petResults: any, eggId: any)
 	end
 end
 
+local function restoreEggHiderVisualState()
+	for instance, state in pairs(eggHiderOriginalVisualState) do
+		if instance and instance.Parent and type(state) == "table" then
+			for property, value in pairs(state) do
+				pcall(function()
+					(instance :: any)[property] = value
+				end)
+			end
+		end
+	end
+	table.clear(eggHiderOriginalVisualState)
+end
+
+local function hideAlternateEggVisuals()
+	if game.GameId ~= 126524116873008 and game.PlaceId ~= 126524116873008 then
+		return
+	end
+	local lib = getLibrary()
+	local variables = lib and lib.Variables
+	if type(variables) ~= "table" or (tonumber(variables.OpeningEgg) or 0) <= 0 then
+		return
+	end
+
+	local function remember(instance: Instance, property: string, value: any)
+		local state = eggHiderOriginalVisualState[instance]
+		if not state then
+			state = {}
+			eggHiderOriginalVisualState[instance] = state
+		end
+		if state[property] == nil then
+			state[property] = value
+		end
+	end
+
+	local camera = Workspace.CurrentCamera
+	if camera then
+		for _, instance in ipairs(camera:GetDescendants()) do
+			if instance:IsA("BasePart") then
+				remember(instance, "LocalTransparencyModifier", instance.LocalTransparencyModifier)
+				instance.LocalTransparencyModifier = 1
+			elseif instance:IsA("ParticleEmitter")
+				or instance:IsA("Beam")
+				or instance:IsA("Trail")
+				or instance:IsA("Smoke")
+				or instance:IsA("Fire")
+				or instance:IsA("Sparkles")
+			then
+				remember(instance, "Enabled", instance.Enabled)
+				instance.Enabled = false
+			elseif instance:IsA("PointLight")
+				or instance:IsA("SpotLight")
+				or instance:IsA("SurfaceLight")
+			then
+				remember(instance, "Enabled", instance.Enabled)
+				instance.Enabled = false
+			elseif instance:IsA("Sound") then
+				remember(instance, "Volume", instance.Volume)
+				instance.Volume = 0
+			elseif instance:IsA("SurfaceGui") then
+				remember(instance, "AlwaysOnTop", instance.AlwaysOnTop)
+				instance.AlwaysOnTop = true
+			end
+		end
+	end
+
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	local eggGui = playerGui and playerGui:FindFirstChild("Egg Open Info")
+	if eggGui then
+		for _, instance in ipairs(eggGui:GetDescendants()) do
+			if instance:IsA("ImageLabel")
+				or instance:IsA("ImageButton")
+				or instance:IsA("ViewportFrame")
+			then
+				remember(instance, "Visible", instance.Visible)
+				instance.Visible = false
+			elseif instance:IsA("Frame") then
+				remember(instance, "BackgroundTransparency", instance.BackgroundTransparency)
+				instance.BackgroundTransparency = 1
+			end
+		end
+	end
+end
+
 local function setEggHiderEnabled(enabled: boolean)
 	App.eggHiderEnabled = enabled == true
 	if App.eggHiderEnabled then
 		ensureHatchOverlay()
 		if hatchOverlayGui then
 			hatchOverlayGui.Enabled = true
+		end
+		if game.GameId == 126524116873008 or game.PlaceId == 126524116873008 then
+			if not eggHiderVisualConnection then
+				eggHiderVisualConnection = RunService.Heartbeat:Connect(function()
+					if not App.alive or not App.eggHiderEnabled then
+						return
+					end
+					local now = os.clock()
+					if now - lastEggHiderVisualScanAt >= 0.05 then
+						lastEggHiderVisualScanAt = now
+						hideAlternateEggVisuals()
+					end
+				end)
+			end
 		end
 		if #hatchHiderSignalConnections > 0 then
 			return
@@ -944,6 +1044,13 @@ local function setEggHiderEnabled(enabled: boolean)
 	if hatchOverlayGui then
 		hatchOverlayGui.Enabled = false
 	end
+	if eggHiderVisualConnection then
+		pcall(function()
+			eggHiderVisualConnection:Disconnect()
+		end)
+		eggHiderVisualConnection = nil
+	end
+	restoreEggHiderVisualState()
 	for _, connection in ipairs(hatchHiderSignalConnections) do
 		pcall(function()
 			connection:Disconnect()
@@ -4920,6 +5027,8 @@ local function parseFuseQuery(query: string): any
 	end
 
 	local golden = false
+	local shortGoldenPrefix = false
+	local explicitGoldenPrefix = false
 	local rainbow = false
 	local shiny = false
 	local changed = true
@@ -4927,10 +5036,12 @@ local function parseFuseQuery(query: string): any
 		changed = false
 		if string.sub(namePart, 1, 6) == "golden" then
 			golden = true
+			explicitGoldenPrefix = true
 			namePart = string.sub(namePart, 7)
 			changed = true
 		elseif string.sub(namePart, 1, 4) == "gold" then
 			golden = true
+			explicitGoldenPrefix = true
 			namePart = string.sub(namePart, 5)
 			changed = true
 		elseif string.sub(namePart, 1, 7) == "rainbow" then
@@ -4946,16 +5057,18 @@ local function parseFuseQuery(query: string): any
 			namePart = string.sub(namePart, 6)
 			changed = true
 		elseif string.sub(namePart, 1, 1) == "g" then
-			golden = true
-			namePart = string.sub(namePart, 2)
-			changed = true
+			if not explicitGoldenPrefix then
+				golden = true
+				shortGoldenPrefix = true
+			end
+			break
 		end
 	end
 
 	if namePart == "" then
 		return nil
 	end
-	return namePart, math.floor(count), golden, rainbow, shiny
+	return namePart, math.floor(count), golden, rainbow, shiny, shortGoldenPrefix
 end
 
 
@@ -4963,7 +5076,7 @@ local function parseFuseQueries(query: string): any
 	local patterns = {}
 	local total = 0
 	for part in string.gmatch(query, "[^,]+") do
-		local baseName, count, golden, rainbow, shiny = parseFuseQuery(part)
+		local baseName, count, golden, rainbow, shiny, shortGoldenPrefix = parseFuseQuery(part)
 		if not baseName or not count then
 			return nil, "Use patterns like goldencat3, gcat3, rainbowcat9, or rbcat9"
 		end
@@ -4973,6 +5086,7 @@ local function parseFuseQueries(query: string): any
 			golden = golden,
 			rainbow = rainbow,
 			shiny = shiny,
+			shortGoldenPrefix = shortGoldenPrefix == true,
 		})
 		total += count
 	end
@@ -5005,6 +5119,74 @@ local function getFusePetIds(query: string): any
 	local matching: { string } = {}
 	local used: { [string]: boolean } = {}
 	for _, pattern in ipairs(patterns) do
+		-- A single-letter `g` is ambiguous for pets whose real name starts with g.
+		-- Prefer the exact normal inventory name when enough of those pets exist;
+		-- `golden<name>` remains the unambiguous golden form.
+		if pattern.shortGoldenPrefix and pattern.golden then
+			local exactNormalName = pattern.baseName
+			local shorthandName = if string.sub(pattern.baseName, 1, 1) == "g"
+			then string.sub(pattern.baseName, 2)
+			else ""
+			local exactNormalCount = 0
+			local exactGoldenCount = 0
+			for _, pet in ipairs(data.Pets) do
+				if type(pet) == "table" and pet.uid and not pet.l then
+					local uid = tostring(pet.uid)
+					local petData = directory[pet.id]
+					local rarity = type(petData) == "table" and petData.rarity
+					local excluded = type(petData) == "table"
+						and (petData.isPremium or rarity == "Event" or rarity == "Exclusive"
+							or rarity == "Secret" or rarity == "Mythical" or petData.isGift)
+					if not used[uid]
+						and not excluded
+						and type(petData) == "table"
+						and normalizeFuseName(petData.name or petData.displayName or pet.id) == exactNormalName
+						and (pet.r == true) == pattern.rainbow
+						and (pet.sh == true) == pattern.shiny
+					then
+						if pet.g == true then
+							exactGoldenCount += 1
+						else
+							exactNormalCount += 1
+						end
+					end
+				end
+			end
+			if exactNormalCount >= pattern.count then
+				pattern.baseName = exactNormalName
+				pattern.golden = false
+			elseif exactGoldenCount >= pattern.count then
+				pattern.baseName = exactNormalName
+				pattern.golden = true
+			elseif shorthandName ~= "" then
+				local shorthandGoldenCount = 0
+				for _, pet in ipairs(data.Pets) do
+					if type(pet) == "table" and pet.uid and not pet.l then
+						local uid = tostring(pet.uid)
+						local petData = directory[pet.id]
+						local rarity = type(petData) == "table" and petData.rarity
+						local excluded = type(petData) == "table"
+							and (petData.isPremium or rarity == "Event" or rarity == "Exclusive"
+							or rarity == "Secret" or rarity == "Mythical" or petData.isGift)
+						if not used[uid]
+							and not excluded
+							and type(petData) == "table"
+							and normalizeFuseName(petData.name or petData.displayName or pet.id) == shorthandName
+							and pet.g == true
+							and (pet.r == true) == pattern.rainbow
+							and (pet.sh == true) == pattern.shiny
+						then
+							shorthandGoldenCount += 1
+						end
+					end
+				end
+				if shorthandGoldenCount >= pattern.count then
+					pattern.baseName = shorthandName
+					pattern.golden = true
+				end
+			end
+		end
+
 		local foundForPattern = 0
 		for _, pet in ipairs(data.Pets) do
 			if type(pet) == "table" and pet.uid and not pet.l then
@@ -5037,24 +5219,111 @@ local function getFusePetIds(query: string): any
 	return matching, nil
 end
 
+local function fireNativeFuseButton(button: any): boolean
+	if not button then
+		return false
+	end
+	if type(firesignal) == "function" then
+		local ok = pcall(firesignal, button.Activated)
+		if ok then
+			return true
+		end
+	end
+	if type(button.Activate) == "function" then
+		return pcall(function()
+			button:Activate()
+		end)
+	end
+	return false
+end
+
+local function fuseThroughNativeGui(petIds: { string }): boolean
+	if not isAlternateThingsVersion() or #petIds == 0 then
+		return false
+	end
+
+	local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+	local gui = playerGui and playerGui:FindFirstChild("FusePets")
+	local frame = gui and gui:FindFirstChild("Frame")
+	local container = frame and frame:FindFirstChild("Container")
+	local holder = container and container:FindFirstChild("Holder")
+	local side = frame and frame:FindFirstChild("Side")
+	local fuseButton = side and side:FindFirstChild("Fuse")
+	if not gui or not gui:IsA("ScreenGui") or not holder or not fuseButton then
+		return false
+	end
+
+	local wasEnabled = gui.Enabled
+	gui.Enabled = true
+	local lib = getLibrary()
+	local signal = lib and lib.Signal
+	if signal and type(signal.Fire) == "function" then
+		pcall(signal.Fire, "Window Opened", gui)
+	end
+
+	local selected = 0
+	for _, uid in ipairs(petIds) do
+		local deadline = os.clock() + 1
+		local petButton = holder:FindFirstChild(uid)
+		while not petButton and os.clock() < deadline do
+			task.wait(0.05)
+			petButton = holder:FindFirstChild(uid)
+		end
+		if petButton and fireNativeFuseButton(petButton) then
+			selected += 1
+			task.wait()
+		end
+	end
+
+	local clicked = selected == #petIds and fireNativeFuseButton(fuseButton)
+	local confirmed = false
+	if clicked then
+		local deadline = os.clock() + 3
+		while os.clock() < deadline do
+			local messageGui = playerGui:FindFirstChild("Message")
+			local messageFrame = messageGui and messageGui:FindFirstChild("Frame")
+			local yesButton = messageFrame and messageFrame:FindFirstChild("Yes")
+			if yesButton and yesButton:IsA("GuiButton") and yesButton.Visible then
+				confirmed = fireNativeFuseButton(yesButton)
+				break
+			end
+			task.wait(0.05)
+		end
+	end
+	if not confirmed and not wasEnabled then
+		gui.Enabled = false
+	end
+	return clicked and confirmed
+end
+
 local function fuseMatchingPets(query: string): boolean
 	local petIds, errorMessage = getFusePetIds(query)
 	if not petIds then
 		warn("Auto Fuse: " .. tostring(errorMessage))
 		return false
 	end
-	local lib = getLibrary()
-	local network = lib and lib.Network
-	if not network or type(network.Invoke) ~= "function" then
-		warn("Auto Fuse: Fuse Pets network is unavailable")
+	if isAlternateThingsVersion() then
+		if fuseThroughNativeGui(petIds) then
+			task.wait(0.5)
+			return true
+		end
+		warn("Auto Fuse: native Fuse Pets UI could not be activated")
 		return false
+	else
+		local lib = getLibrary()
+		local network = lib and lib.Network
+		if not network or type(network.Invoke) ~= "function" then
+			warn("Auto Fuse: Fuse Pets network is unavailable")
+			return false
+		end
+		local ok, success, response = pcall(network.Invoke, "Fuse Pets", petIds)
+		if not ok or success ~= true then
+			warn("Auto Fuse failed or was rejected:", response or success or "no server confirmation")
+			return false
+		end
+		task.wait(0.5)
+		return true
 	end
-	local ok, success, response = pcall(network.Invoke, "Fuse Pets", petIds)
-	if not ok or success == false then
-		warn("Auto Fuse failed:", response or success)
-		return false
-	end
-	return true
 end
 
 local autoFuseLoop = task.spawn(function()

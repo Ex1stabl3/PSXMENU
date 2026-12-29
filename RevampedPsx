@@ -271,8 +271,9 @@ local App = {
 	autofarmAntiKickEnabled = false,
 	autoHatchEnabled = false,
 	proximityHatchEnabled = false,
+	autoExclusiveEggEnabled = false,
 	eggHiderEnabled = false,
-	hatchCooldown = 0.125,
+	hatchCooldown = 0.05,
 	fastHatchDelay = 0.05,
 	fastHatchMode = "1x",
 	fastHatchZone = "",
@@ -288,6 +289,9 @@ local App = {
 	autoClaimRewardsEnabled = false,
 	autoGoldPetsEnabled = false,
 	autoRainbowPetsEnabled = false,
+	autoEnchantEnabled = false,
+	autoEnchantPetUids = {} :: { string },
+	autoEnchantQuery = "",
 	autoGoldQuery = "",
 	autoRainbowQuery = "",
 	autoFuseEnabled = false,
@@ -450,6 +454,10 @@ local cachedLibrary: any = nil
 local cachedBuyEggRemote: RemoteFunction? = nil
 local antiAfkConnection: RBXScriptConnection? = nil
 local lastHatchWarningAt = 0
+local lastExclusiveEggWarningAt = 0
+local exclusiveEggOpenInFlight = false
+local autoExclusiveEggLoop = nil
+local autoEnchantLoop = nil
 local lastPetPositionAt = 0
 
 local function sendAntiAfkActivity()
@@ -2305,13 +2313,145 @@ local function isInventoryFull(): boolean
 	return false
 end
 
-local function getFastHatchArgs(eggId: string): (string, boolean, boolean)
+local function getFastHatchArgs(eggId: string): (string, boolean, boolean, boolean)
 	if App.fastHatchMode == "3x" then
-		return eggId, true, false
+		return eggId, true, false, false
 	elseif App.fastHatchMode == "8x" then
-		return eggId, false, true
+		return eggId, false, true, true
 	end
-	return eggId, false, false
+	return eggId, false, false, false
+end
+
+-- This game's egg remote expects the selected egg name as its first argument.
+local function invokeAlternateEggHatch(eggName: string)
+	local hatchRemote = ReplicatedStorage:GetChildren()[55]
+	if not hatchRemote or not hatchRemote:IsA("RemoteFunction") then
+		if os.clock() - lastHatchWarningAt >= 3 then
+			lastHatchWarningAt = os.clock()
+			warn("Auto hatch remote unavailable at ReplicatedStorage child 55")
+		end
+		return false, nil, "missing egg remote"
+	end
+	return pcall(hatchRemote.InvokeServer, hatchRemote, eggName, true, false, false)
+end
+
+local function scanExclusiveEggInventory(): { { uid: string, count: number, name: string } }
+	local lib = getLibrary()
+	local save = lib and lib.Save and lib.Save.Get and lib.Save.Get()
+	local petDirectory = lib and lib.Directory and lib.Directory.Pets
+	if type(save) ~= "table" or type(save.Pets) ~= "table" or type(petDirectory) ~= "table" then
+		return {}
+	end
+
+	local groupsById: { [string]: { uid: string, count: number, name: string } } = {}
+	local groups: { { uid: string, count: number, name: string } } = {}
+	for _, item in ipairs(save.Pets) do
+		if type(item) == "table" and item.uid ~= nil and item.id ~= nil then
+			local petData = petDirectory[item.id]
+			if type(petData) == "table" and petData.isGift == true then
+				local id = tostring(item.id)
+				local group = groupsById[id]
+				if not group then
+					group = {
+						uid = tostring(item.uid),
+						count = 0,
+						name = tostring(petData.name or id),
+					}
+					groupsById[id] = group
+					table.insert(groups, group)
+				end
+				group.count += 1
+			end
+		end
+	end
+	return groups
+end
+
+local function invokeExclusiveEggOpen(eggUid: string, amount: number): boolean
+	if not isTargetFastHatchGame()
+		or not App.alive
+		or eggUid == ""
+		or amount <= 0
+		or exclusiveEggOpenInFlight
+	then
+		return false
+	end
+
+	local lib = getLibrary()
+	local signal = lib and lib.Signal
+	if not signal or type(signal.Invoke) ~= "function" then
+		if os.clock() - lastExclusiveEggWarningAt >= 3 then
+			lastExclusiveEggWarningAt = os.clock()
+			warn("Auto exclusive eggs could not resolve the game's Signal.Invoke")
+		end
+		return false
+	end
+
+	exclusiveEggOpenInFlight = true
+	local ok, accepted, response = pcall(signal.Invoke, "Exclusive Eggs: Open", eggUid, amount)
+	exclusiveEggOpenInFlight = false
+	if not ok or accepted ~= true then
+		if os.clock() - lastExclusiveEggWarningAt >= 3 then
+			lastExclusiveEggWarningAt = os.clock()
+			warn("Auto exclusive egg open failed:", eggUid, amount, if ok then response else accepted)
+		end
+		return false
+	end
+	return true
+end
+
+local function openAllExclusiveEggs(): boolean
+	if not isTargetFastHatchGame() or not App.alive or exclusiveEggOpenInFlight then
+		return false
+	end
+
+	local groups = scanExclusiveEggInventory()
+	local openedAny = false
+	for _, group in ipairs(groups) do
+		local remaining = group.count
+		while remaining > 0 and App.alive and App.autoExclusiveEggEnabled do
+			local amount = if remaining >= 8 then 8 elseif remaining >= 3 then 3 else 1
+			if not invokeExclusiveEggOpen(group.uid, amount) then
+				break
+			end
+			openedAny = true
+			remaining -= amount
+			task.wait(math.max(tonumber(App.hatchCooldown) or 0.05, 0.05))
+		end
+	end
+	return openedAny
+end
+
+local function fireOneLuckyClickPerVisibleEgg(): number
+	if not isTargetFastHatchGame() or not App.alive or type(getconnections) ~= "function" then
+		return 0
+	end
+
+	local things = Workspace:FindFirstChild("__THINGS") or Workspace:FindFirstChild("__ITEMS")
+	local eggPets = things and things:FindFirstChild("ExclusiveEggPets")
+	if not eggPets then
+		return 0
+	end
+
+	local clicked = 0
+	for _, descendant in ipairs(eggPets:GetDescendants()) do
+		if descendant:IsA("ClickDetector") then
+			local connectionsOk, connections = pcall(getconnections, descendant.MouseClick)
+			if connectionsOk and type(connections) == "table" then
+				for _, connection in ipairs(connections) do
+					local callback = connection.Function
+					if type(callback) == "function" then
+						local callbackOk = pcall(callback)
+						if callbackOk then
+							clicked += 1
+						end
+						break
+					end
+				end
+			end
+		end
+	end
+	return clicked
 end
 
 local function requestHatch(eggId: string): boolean
@@ -2326,10 +2466,11 @@ local function requestHatch(eggId: string): boolean
 	local isAlternateVersion = isAlternateThingsVersion()
 	local ok, bought, response
 
-	if isAlternateVersion or isTargetFastHatchGame() then
-		local hatchRemote = if isTargetFastHatchGame()
-			then (ReplicatedStorage:FindFirstChild("Network") and ReplicatedStorage.Network:FindFirstChild("Buy Egg"))
-			else getBuyEggRemote()
+	if isAlternateVersion then
+		ok, bought, response = invokeAlternateEggHatch(eggId)
+	elseif isTargetFastHatchGame() then
+		local hatchRemote = ReplicatedStorage:FindFirstChild("Network")
+			and ReplicatedStorage.Network:FindFirstChild("Buy Egg")
 		if not hatchRemote then
 			if os.clock() - lastHatchWarningAt >= 3 then
 				lastHatchWarningAt = os.clock()
@@ -2380,6 +2521,219 @@ local function getEnchantDropdownOptions(): { string }
 	end
 	table.sort(options)
 	return options
+end
+
+local function isEnchantablePet(pet: any, petDirectory: any): boolean
+	if type(pet) ~= "table" or pet.uid == nil or pet.id == nil then
+		return false
+	end
+	local petData = petDirectory[tostring(pet.id)] or petDirectory[pet.id]
+	if type(petData) ~= "table" then
+		return false
+	end
+	return not petData.isGift
+		and not petData.huge
+		and not petData.titanic
+		and not petData.companionEnchantLevel
+		and petData.rarity ~= "Mythical"
+		and petData.rarity ~= "Secret"
+		and petData.rarity ~= "Exclusive"
+end
+
+local ENCHANT_LEVEL_ROMAN: { [number]: string } = {
+	[1] = "I",
+	[2] = "II",
+	[3] = "III",
+	[4] = "IV",
+	[5] = "V",
+	[6] = "VI",
+}
+
+local function splitEnchantTargets(text: string): { string }
+	local targets: { string } = {}
+	for part in string.gmatch(text, "[^,]+") do
+		local target = normalizeText(part)
+		if target ~= "" then
+			table.insert(targets, target)
+		end
+	end
+	return targets
+end
+
+local function petHasDesiredEnchant(pet: any, targets: { string }, powersDirectory: any): boolean
+	if type(pet) ~= "table" or type(pet.powers) ~= "table" or #targets == 0 then
+		return false
+	end
+	for _, power in ipairs(pet.powers) do
+		if type(power) == "table" then
+			local powerName = tostring(power[1] or "")
+			local level = tonumber(power[2])
+			local candidates: { string } = { powerName }
+			if level then
+				table.insert(candidates, powerName .. " " .. tostring(level))
+				if ENCHANT_LEVEL_ROMAN[level] then
+					table.insert(candidates, powerName .. " " .. ENCHANT_LEVEL_ROMAN[level])
+				end
+			end
+			local powerData = type(powersDirectory) == "table" and powersDirectory[powerName]
+			local tierData = type(powerData) == "table" and type(powerData.tiers) == "table" and level
+				and (powerData.tiers[level] or powerData.tiers[tostring(level)])
+			if type(tierData) == "table" and tierData.title then
+				table.insert(candidates, tostring(tierData.title))
+			end
+			for _, candidate in ipairs(candidates) do
+				local normalizedCandidate = normalizeText(candidate)
+				for _, target in ipairs(targets) do
+					if normalizedCandidate == target then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function isNearEnchantMachine(): boolean
+	local lib = getLibrary()
+	local worldCommands = lib and lib.WorldCmds
+	if not worldCommands or type(worldCommands.GetMap) ~= "function" then
+		return false
+	end
+
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local map = worldCommands.GetMap()
+	local interactive = map and map:FindFirstChild("Interactive")
+	local enchanting = interactive and interactive:FindFirstChild("Enchanting")
+	local pad = enchanting and enchanting:FindFirstChild("Pad")
+	if not root or not pad then
+		return false
+	end
+
+	local libraryFolder = ReplicatedStorage:FindFirstChild("Library")
+	local proximityModule = libraryFolder and libraryFolder:FindFirstChild("EnchantProximity")
+	if not proximityModule or not proximityModule:IsA("ModuleScript") then
+		return false
+	end
+	local ok, proximity = pcall(require, proximityModule)
+	if not ok or type(proximity) ~= "table" or type(proximity.IsNear) ~= "function" then
+		return false
+	end
+	local nearOk, near = pcall(proximity.IsNear, root, pad)
+	return nearOk and near == true
+end
+
+local function getAutoEnchantPetOptions(): ({ string }, { [string]: string })
+	local options: { string } = {}
+	local optionToUid: { [string]: string } = {}
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	local petDirectory = lib and lib.Directory and lib.Directory.Pets
+	if not save or type(save.Get) ~= "function" or type(petDirectory) ~= "table" then
+		return options, optionToUid
+	end
+
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" or type(data.Pets) ~= "table" then
+		return options, optionToUid
+	end
+
+	local pets = table.clone(data.Pets)
+	table.sort(pets, function(a: any, b: any): boolean
+		return (tonumber(a and a.s) or 0) > (tonumber(b and b.s) or 0)
+	end)
+
+	for _, pet in ipairs(pets) do
+		local petData = type(pet) == "table" and petDirectory[tostring(pet.id)]
+		if type(pet) == "table" and pet.uid ~= nil and type(petData) == "table" then
+			local displayName = tostring(petData.name or pet.id)
+			local power = tostring(tonumber(pet.s) or pet.s or 0)
+			local uid = tostring(pet.uid)
+			local option = displayName .. " | Power: " .. power .. " | " .. string.sub(uid, -6)
+			optionToUid[option] = uid
+			table.insert(options, option)
+		end
+	end
+	return options, optionToUid
+end
+
+local function getAutoEnchantBatch(targets: { string }, selectedUids: { string }): { string }
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	local petDirectory = lib and lib.Directory and lib.Directory.Pets
+	local powersDirectory = lib and lib.Directory and lib.Directory.Powers
+	if #targets == 0 or #selectedUids == 0 or not save or type(save.Get) ~= "function" or type(petDirectory) ~= "table" then
+		return {}
+	end
+
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" or type(data.Pets) ~= "table" then
+		return {}
+	end
+
+	local pets = table.clone(data.Pets)
+	table.sort(pets, function(a: any, b: any): boolean
+		local aStrength = tonumber(a and a.s) or 0
+		local bStrength = tonumber(b and b.s) or 0
+		if aStrength ~= bStrength then
+			return aStrength > bStrength
+		end
+		return tostring(a and a.uid or "") < tostring(b and b.uid or "")
+	end)
+
+	local selectedSet: { [string]: boolean } = {}
+	for i = 1, math.min(#selectedUids, 3) do
+		selectedSet[tostring(selectedUids[i])] = true
+	end
+
+	local batch: { string } = {}
+	for _, pet in ipairs(pets) do
+		local uid = tostring(pet.uid or "")
+		if selectedSet[uid] then
+			if isEnchantablePet(pet, petDirectory) and not petHasDesiredEnchant(pet, targets, powersDirectory) then
+				table.insert(batch, uid)
+			end
+			if #batch >= 3 then
+				break
+			end
+		end
+	end
+	return batch
+end
+
+local function invokeAutoEnchantBatch(sequence: { string }, targets: { string }): { string }?
+	if not isAlternateThingsVersion()
+		or not App.alive
+		or not App.autoEnchantEnabled
+		or #targets == 0
+		or #sequence == 0
+		or not isNearEnchantMachine()
+	then
+		return nil
+	end
+
+	local lib = getLibrary()
+	local network = lib and lib.Network
+	local powersDirectory = lib and lib.Directory and lib.Directory.Powers
+	if not network or type(network.Invoke) ~= "function" then
+		return nil
+	end
+
+	local ok, success, result = pcall(function()
+		return network.Invoke("Enchant Pets", sequence, { halloween = false })
+	end)
+	if not ok or success == false or type(result) ~= "table" then
+		return nil
+	end
+
+	local remaining: { string } = {}
+	for _, pet in ipairs(result) do
+		if type(pet) == "table" and pet.uid ~= nil and not petHasDesiredEnchant(pet, targets, powersDirectory) then
+			table.insert(remaining, tostring(pet.uid))
+		end
+	end
+	return remaining
 end
 
 local function areStringListsEqual(a: { string }, b: { string }): boolean
@@ -2770,7 +3124,9 @@ end
 
 local eggOptions = getEggDropdownOptions()
 local enchantOptions = getEnchantDropdownOptions()
+local enchantPetOptions, enchantPetOptionToUid = getAutoEnchantPetOptions()
 local eggDropdown: any = nil
+local enchantPetDropdown: any = nil
 
 if petsTab and type(petsTab.CreateDropdown) == "function" then
 	if isTargetFastHatchGame() then
@@ -2853,6 +3209,27 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 					if App.alive then
 						local chosen = if typeof(value) == "table" then tostring(value[1] or "Single") else tostring(value or "Single")
 						App.fastHatchMode = if chosen == "Triple" then "3x" elseif chosen == "Octuple" then "8x" else "1x"
+					end
+				end,
+			})
+		end)
+		pcall(function()
+			petsTab:CreateSection("Exclusive Eggs")
+		end)
+		pcall(function()
+			petsTab:CreateParagraph({
+				Title = "WARNING",
+				Content = "This opens ALL exclusive eggs/gifts found in your inventory, including rare or valuable ones, and clicks each active egg for luck. Only enable it if you are sure.",
+			})
+		end)
+		pcall(function()
+			petsTab:CreateToggle({
+				Name = "Auto Open ALL Exclusive Eggs",
+				Flag = "Pets_AutoExclusiveEggs",
+				CurrentValue = false,
+				Callback = function(value: boolean)
+					if App.alive then
+						App.autoExclusiveEggEnabled = value == true
 					end
 				end,
 			})
@@ -3042,6 +3419,72 @@ if petsTab and type(petsTab.CreateDropdown) == "function" then
 			end,
 		})
 	end)
+	if isAlternateThingsVersion() then
+		pcall(function()
+			enchantPetDropdown = petsTab:CreateDropdown({
+				Name = "Pets to Auto Enchant (up to 3)",
+				Flag = "Pets_AutoEnchantPet_126524116873008",
+				Options = enchantPetOptions,
+				CurrentOption = {},
+				MultipleOptions = true,
+				MaxOptions = 3,
+				Callback = function(option: any)
+					if not App.alive then
+						return
+					end
+					local selected: { string } = {}
+					if typeof(option) == "table" then
+						for i = 1, math.min(#option, 3) do
+							local display = tostring(option[i] or "")
+							local uid = enchantPetOptionToUid[display]
+							if uid then
+								table.insert(selected, uid)
+							end
+						end
+					else
+						local uid = enchantPetOptionToUid[tostring(option or "")]
+						if uid then
+							table.insert(selected, uid)
+						end
+					end
+					App.autoEnchantPetUids = selected
+				end,
+			})
+		end)
+		pcall(function()
+			petsTab:CreateParagraph({
+				Title = "Auto Enchant",
+				Content = "Choose up to 3 pets and enter the enchant target first. Use the exact displayed name, such as Fantasy Coins V or Fantasy Coins IV. Comma-separated targets stop on the first match. This still costs the normal enchant fee and only runs near the enchanting machine.",
+			})
+		end)
+		if type(petsTab.CreateInput) == "function" then
+			pcall(function()
+				petsTab:CreateInput({
+					Name = "Enchant Target(s)",
+					Flag = "Pets_AutoEnchantQuery_126524116873008",
+					PlaceholderText = "Fantasy Coins V, Fantasy Coins IV",
+					RemoveTextAfterFocusLost = false,
+					Callback = function(value: string)
+						if App.alive then
+							App.autoEnchantQuery = tostring(value or "")
+						end
+					end,
+				})
+			end)
+		end
+		pcall(function()
+			petsTab:CreateToggle({
+				Name = "Auto Enchant (Game-Specific)",
+				Flag = "Pets_AutoEnchant_126524116873008",
+				CurrentValue = false,
+				Callback = function(value: boolean)
+					if App.alive then
+						App.autoEnchantEnabled = value == true
+					end
+				end,
+			})
+		end)
+	end
 	end
 end
 
@@ -3517,6 +3960,8 @@ local function killEverything()
 	App.autoClaimPlaytimeEnabled = false
 	App.autoHatchEnabled = false
 	App.proximityHatchEnabled = false
+	App.autoExclusiveEggEnabled = false
+	App.autoEnchantEnabled = false
 	diamondTargetCoin = nil
 	if antiAfkConnection then
 		pcall(function()
@@ -4107,6 +4552,7 @@ end)
 
 local autoHatchLoop = task.spawn(function()
 	local alternateHatchesInFlight = 0
+	local fastHatchesInFlight = 0
 	while App.alive do
 		if not App.autoHatchEnabled and not App.proximityHatchEnabled then
 			task.wait(0.05)
@@ -4124,9 +4570,10 @@ local autoHatchLoop = task.spawn(function()
 					targetEggId = resolveZoneEggId(App.fastHatchZone)
 				end
 			end
-			if targetEggId then
+			if targetEggId and fastHatchesInFlight < 4 then
 				setHatchTrackedEgg(targetEggId)
 				local eggToHatch = targetEggId
+				fastHatchesInFlight += 1
 				task.spawn(function()
 					local network = ReplicatedStorage:FindFirstChild("Network")
 					local hatchRemote = network and network:FindFirstChild("Buy Egg")
@@ -4136,6 +4583,7 @@ local autoHatchLoop = task.spawn(function()
 							hatchRemote:InvokeServer(idArg, arg2, arg3)
 						end)
 					end
+					fastHatchesInFlight -= 1
 				end)
 			end
 				task.wait(0.05)
@@ -4153,13 +4601,11 @@ local autoHatchLoop = task.spawn(function()
 
 		if targetEggId and proximityOnlyVersion then
 			setHatchTrackedEgg(targetEggId)
-			local hatchRemote = getBuyEggRemote()
-			if hatchRemote and alternateHatchesInFlight < 4 then
+			if alternateHatchesInFlight < 4 then
 				local eggId = targetEggId
 				alternateHatchesInFlight += 1
 				task.spawn(function()
-					local idArg, arg2, arg3 = getFastHatchArgs(eggId)
-					local ok, result = pcall(hatchRemote.InvokeServer, hatchRemote, idArg, arg2, arg3)
+					local ok, result = invokeAlternateEggHatch(eggId)
 					alternateHatchesInFlight -= 1
 					if not ok and App.alive and os.clock() - lastHatchWarningAt >= 3 then
 						lastHatchWarningAt = os.clock()
@@ -4176,6 +4622,75 @@ local autoHatchLoop = task.spawn(function()
 			task.wait(App.hatchCooldown)
 		else
 			task.wait(0.05)
+		end
+	end
+end)
+
+autoExclusiveEggLoop = task.spawn(function()
+	while App.alive do
+		if not isTargetFastHatchGame()
+			or not App.autoExclusiveEggEnabled
+		then
+			task.wait(0.05)
+			continue
+		end
+
+		local clicked = fireOneLuckyClickPerVisibleEgg()
+		if clicked > 0 then
+			task.wait(1)
+		else
+			openAllExclusiveEggs()
+			task.wait(0.05)
+		end
+	end
+end)
+
+autoEnchantLoop = task.spawn(function()
+	local rerollSequence: { string } = {}
+	local rerollTargetsKey = ""
+	local rerollPetKey = ""
+
+	while App.alive do
+		local targetText = App.autoEnchantQuery
+		if normalizeText(targetText) == "" then
+			targetText = App.selectedEnchant
+		end
+		local targets = splitEnchantTargets(targetText)
+		local targetsKey = table.concat(targets, ",")
+		if not isAlternateThingsVersion()
+			or not App.autoEnchantEnabled
+			or #targets == 0
+		then
+			table.clear(rerollSequence)
+			rerollTargetsKey = ""
+			rerollPetKey = ""
+			task.wait(0.05)
+			continue
+		end
+
+		local selectedPetKey = table.concat(App.autoEnchantPetUids, ",")
+		if rerollTargetsKey ~= targetsKey
+			or rerollPetKey ~= selectedPetKey
+			or #rerollSequence == 0
+		then
+			rerollSequence = getAutoEnchantBatch(targets, App.autoEnchantPetUids)
+			rerollTargetsKey = targetsKey
+			rerollPetKey = selectedPetKey
+		end
+
+		if #rerollSequence == 0 then
+			task.wait(0.2)
+			continue
+		end
+
+		local nextSequence = invokeAutoEnchantBatch(rerollSequence, targets)
+		if nextSequence then
+			rerollSequence = nextSequence
+			-- No artificial cooldown: the next request starts as soon as this one returns.
+			task.wait()
+		else
+			table.clear(rerollSequence)
+			task.wait(0.2)
 		end
 	end
 end)
@@ -4760,6 +5275,8 @@ App.onCleanup(function()
 	pcall(task.cancel, autoTripleDamageLoop)
 	pcall(task.cancel, autoClaimPlaytimeLoop)
 	pcall(task.cancel, autoHatchLoop)
+	pcall(task.cancel, autoExclusiveEggLoop)
+	pcall(task.cancel, autoEnchantLoop)
 	pcall(task.cancel, autoGoldPetsLoop)
 	pcall(task.cancel, autoRainbowPetsLoop)
 	pcall(task.cancel, autoFuseLoop)

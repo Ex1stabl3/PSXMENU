@@ -289,7 +289,6 @@ local App = {
 	diamondFarmEnabled = false,
 	autoClaimRewardsEnabled = false,
 	autoDaycareEnabled = false,
-	autoClaimDaycareEnabled = false,
 	autoEnchantEnabled = false,
 	autoEnchantPetUids = {} :: { string },
 	autoEnchantQuery = "",
@@ -3630,24 +3629,12 @@ if petsTab and type(petsTab.CreateToggle) == "function" then
 	end)
 	pcall(function()
 		petsTab:CreateToggle({
-			Name = "Auto Daycare",
+			Name = "Auto Daycare (Claim + Refill)",
 			Flag = "Pets_AutoDaycare",
 			CurrentValue = false,
 			Callback = function(value: boolean)
 				if App.alive then
 					App.autoDaycareEnabled = value == true
-				end
-			end,
-		})
-	end)
-	pcall(function()
-		petsTab:CreateToggle({
-			Name = "Auto Claim Daycare",
-			Flag = "Pets_AutoClaimDaycare",
-			CurrentValue = false,
-			Callback = function(value: boolean)
-				if App.alive then
-					App.autoClaimDaycareEnabled = value == true
 				end
 			end,
 		})
@@ -5240,6 +5227,18 @@ local function daycareHasReadyPet(): boolean
 	return false
 end
 
+local function daycareHasEnrolledPet(): boolean
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	if not save or type(save.Get) ~= "function" then return false end
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" then return false end
+	local queue = if lib.Shared and lib.Shared.IsHardcore
+		then data.DaycareHardcoreQueue
+		else data.DaycareQueue
+	return type(queue) == "table" and #queue > 0
+end
+
 local function claimDaycare(): boolean
 	local remote = getNetworkRemote("Daycare: Claim")
 	if not remote then
@@ -5256,22 +5255,30 @@ end
 
 local autoDaycareLoop = task.spawn(function()
 	while App.alive do
-		if App.autoDaycareEnabled and App.autoDaycareQuery ~= "" then
-			enrollDaycarePets(App.autoDaycareQuery)
-			task.wait(0.75)
-		else
-			task.wait(0.25)
-		end
-	end
-end)
-
-local autoClaimDaycareLoop = task.spawn(function()
-	while App.alive do
-		if App.autoClaimDaycareEnabled and daycareHasReadyPet() then
-			claimDaycare()
-			task.wait(0.75)
-		else
+		if not App.autoDaycareEnabled or App.autoDaycareQuery == "" then
 			task.wait(1)
+			continue
+		end
+
+		if not daycareHasEnrolledPet() then
+			enrollDaycarePets(App.autoDaycareQuery)
+			task.wait(10)
+			continue
+		end
+
+		-- Check for a completed queue once every 10 seconds. After Claim All,
+		-- give the server 20 seconds before submitting the next batch.
+		if daycareHasReadyPet() then
+			if claimDaycare() then
+				task.wait(20)
+				if App.alive and App.autoDaycareEnabled and App.autoDaycareQuery ~= "" then
+					enrollDaycarePets(App.autoDaycareQuery)
+				end
+			else
+				task.wait(10)
+			end
+		else
+			task.wait(10)
 		end
 	end
 end)
@@ -5810,7 +5817,6 @@ App.onCleanup(function()
 	pcall(task.cancel, autoExclusiveEggLoop)
 	pcall(task.cancel, autoEnchantLoop)
 	pcall(task.cancel, autoDaycareLoop)
-	pcall(task.cancel, autoClaimDaycareLoop)
 	pcall(task.cancel, autoFuseLoop)
 	pcall(task.cancel, statsLoop)
 

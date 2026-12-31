@@ -241,6 +241,7 @@ local PET_CONTAINER_NAMES: { [string]: boolean } = {
 }
 
 local FAST_HATCH_GAME_ID = 7234649303
+local FAST_HATCH_MAX_IN_FLIGHT = 8
 local FAST_HATCH_ZONES: { string } = {
 	"Christmas",
 	"Spawn Eggs",
@@ -287,13 +288,12 @@ local App = {
 	antiAfkEnabled = false,
 	diamondFarmEnabled = false,
 	autoClaimRewardsEnabled = false,
-	autoGoldPetsEnabled = false,
-	autoRainbowPetsEnabled = false,
+	autoDaycareEnabled = false,
+	autoClaimDaycareEnabled = false,
 	autoEnchantEnabled = false,
 	autoEnchantPetUids = {} :: { string },
 	autoEnchantQuery = "",
-	autoGoldQuery = "",
-	autoRainbowQuery = "",
+	autoDaycareQuery = "",
 	autoFuseEnabled = false,
 	autoFuseQuery = "",
 	autoTripleCoinsEnabled = false,
@@ -452,12 +452,14 @@ local singlePetInvalidSince: { [string]: number } = {}
 local singlePetInstanceTargets: { [Instance]: Instance } = setmetatable({}, { __mode = "k" }) :: any
 local cachedLibrary: any = nil
 local cachedBuyEggRemote: RemoteFunction? = nil
+local cachedNetworkRemotes: { [string]: RemoteFunction } = {}
 local antiAfkConnection: RBXScriptConnection? = nil
 local lastHatchWarningAt = 0
 local lastExclusiveEggWarningAt = 0
 local exclusiveEggOpenInFlight = false
 local autoExclusiveEggLoop = nil
 local autoEnchantLoop = nil
+local autoHatchOkLoop = nil
 local lastPetPositionAt = 0
 
 local function sendAntiAfkActivity()
@@ -508,10 +510,11 @@ local function getLibrary(): any
 		return cachedLibrary
 	end
 	local framework = ReplicatedStorage:FindFirstChild("Framework")
-	if not framework then
-		return nil
+	local libModule = framework and framework:FindFirstChild("Library")
+	-- The current PSX build exposes Library directly under ReplicatedStorage.
+	if not libModule then
+		libModule = ReplicatedStorage:FindFirstChild("Library")
 	end
-	local libModule = framework:FindFirstChild("Library")
 	if not libModule or not libModule:IsA("ModuleScript") then
 		return nil
 	end
@@ -523,9 +526,17 @@ local function getLibrary(): any
 	return nil
 end
 
-local function getBuyEggRemote(): RemoteFunction?
-	if cachedBuyEggRemote and cachedBuyEggRemote.Parent then
-		return cachedBuyEggRemote
+local function getNetworkRemote(remoteName: string): RemoteFunction?
+	local cached = cachedNetworkRemotes[remoteName]
+	if cached and cached.Parent then
+		return cached
+	end
+
+	local networkFolder = ReplicatedStorage:FindFirstChild("Network")
+	local namedRemote = networkFolder and networkFolder:FindFirstChild(remoteName)
+	if namedRemote and namedRemote:IsA("RemoteFunction") then
+		cachedNetworkRemotes[remoteName] = namedRemote
+		return namedRemote
 	end
 
 	local lib = getLibrary()
@@ -541,14 +552,22 @@ local function getBuyEggRemote(): RemoteFunction?
 	end
 	for _, resolver in pairs(upvalues) do
 		if type(resolver) == "function" then
-			local resolved, candidate = pcall(resolver, "Buy Egg")
+			local resolved, candidate = pcall(resolver, remoteName)
 			if resolved and typeof(candidate) == "Instance" and candidate:IsA("RemoteFunction") then
-				cachedBuyEggRemote = candidate :: RemoteFunction
-				return cachedBuyEggRemote
+				cachedNetworkRemotes[remoteName] = candidate :: RemoteFunction
+				return candidate :: RemoteFunction
 			end
 		end
 	end
 	return nil
+end
+
+local function getBuyEggRemote(): RemoteFunction?
+	if cachedBuyEggRemote and cachedBuyEggRemote.Parent then
+		return cachedBuyEggRemote
+	end
+	cachedBuyEggRemote = getNetworkRemote("Buy Egg")
+	return cachedBuyEggRemote
 end
 
 local hatchHiderSignalConnections: { RBXScriptConnection } = {}
@@ -823,8 +842,13 @@ local function setHatchTrackedEgg(eggId: any)
 		hatchOtherCounts[variantName] = 0
 	end
 
-	if type(eggData.drops) == "table" then
-		for _, drop in ipairs(eggData.drops) do
+	local drops = eggData.drops
+	if type(drops) == "string" then
+		local baseEgg = eggDirectory[drops]
+		drops = type(baseEgg) == "table" and baseEgg.drops or nil
+	end
+	if type(drops) == "table" then
+		for _, drop in ipairs(drops) do
 			local petId = if type(drop) == "table" then tostring(drop[1] or drop.id or "") else ""
 			if petId ~= "" and not hatchTrackedPetIds[petId] then
 				hatchTrackedPetIds[petId] = true
@@ -2431,11 +2455,11 @@ end
 
 -- This game's egg remote expects the selected egg name as its first argument.
 local function invokeAlternateEggHatch(eggName: string)
-	local hatchRemote = ReplicatedStorage:GetChildren()[55]
+	local hatchRemote = getBuyEggRemote()
 	if not hatchRemote or not hatchRemote:IsA("RemoteFunction") then
 		if os.clock() - lastHatchWarningAt >= 3 then
 			lastHatchWarningAt = os.clock()
-			warn("Auto hatch remote unavailable at ReplicatedStorage child 55")
+			warn("Auto hatch Buy Egg remote could not be resolved")
 		end
 		return false, nil, "missing egg remote"
 	end
@@ -2843,12 +2867,14 @@ local function invokeAutoEnchantBatch(sequence: { string }, targets: { string })
 	return remaining
 end
 
-local function areStringListsEqual(a: { string }, b: { string }): boolean
-	if #a ~= #b then
+local function areStringListsEqual(a: any, b: any): boolean
+	local first = if type(a) == "table" then a else {}
+	local second = if type(b) == "table" then b else {}
+	if #first ~= #second then
 		return false
 	end
-	for i = 1, #a do
-		if a[i] ~= b[i] then
+	for i = 1, #first do
+		if first[i] ~= second[i] then
 			return false
 		end
 	end
@@ -3193,14 +3219,17 @@ if type(rayfieldUnload) == "function" then
 	end)
 end
 
-local farmTab = createTabSafe(window, "Farm")
-local playerTab = createTabSafe(window, "Player")
-local diamondTab: any = nil
-local statsTab = createTabSafe(window, "Stats")
-local petsTab = createTabSafe(window, "Pets")
-local miscTab = createTabSafe(window, "Misc")
-
 local statsControls: { [string]: any } = {}
+local zoneDropdown: any = nil
+
+do
+	local farmTab = createTabSafe(window, "Farm")
+	local playerTab = createTabSafe(window, "Player")
+	local diamondTab: any = nil
+	local statsTab = createTabSafe(window, "Stats")
+	local petsTab = createTabSafe(window, "Pets")
+	local miscTab = createTabSafe(window, "Misc")
+
 if statsTab then
 	pcall(function()
 		statsTab:CreateSection({ name = "Currency Rates" })
@@ -3597,60 +3626,48 @@ end
 
 if petsTab and type(petsTab.CreateToggle) == "function" then
 	pcall(function()
-		petsTab:CreateSection("Golden Machine")
+		petsTab:CreateSection("Daycare")
 	end)
 	pcall(function()
 		petsTab:CreateToggle({
-			Name = "Auto Gold Pets",
-			Flag = "Pets_AutoGoldPets",
+			Name = "Auto Daycare",
+			Flag = "Pets_AutoDaycare",
 			CurrentValue = false,
 			Callback = function(value: boolean)
 				if App.alive then
-					App.autoGoldPetsEnabled = value == true
+					App.autoDaycareEnabled = value == true
 				end
 			end,
 		})
 	end)
 	pcall(function()
 		petsTab:CreateToggle({
-			Name = "Auto Rainbow Pets",
-			Flag = "Pets_AutoRainbowPets",
+			Name = "Auto Claim Daycare",
+			Flag = "Pets_AutoClaimDaycare",
 			CurrentValue = false,
 			Callback = function(value: boolean)
 				if App.alive then
-					App.autoRainbowPetsEnabled = value == true
+					App.autoClaimDaycareEnabled = value == true
 				end
 			end,
 		})
 	end)
-		if type(petsTab.CreateInput) == "function" then
-			pcall(function()
-				petsTab:CreateInput({
-					Name = "Gold Pets (comma-separated, each 1-6)",
-					Flag = "Pets_AutoGoldQuery",
-					PlaceholderText = "northpole6, cat3",
-					RemoveTextAfterFocusLost = false,
-					Callback = function(value: string)
-						if App.alive then App.autoGoldQuery = tostring(value or "") end
-					end,
-				})
-			end)
-			pcall(function()
-				petsTab:CreateInput({
-					Name = "Rainbow Pets (Golden, comma-separated, each 1-6)",
-					Flag = "Pets_AutoRainbowQuery",
-					PlaceholderText = "gnorthpole6, gcat3",
-					RemoveTextAfterFocusLost = false,
-					Callback = function(value: string)
-						if App.alive then App.autoRainbowQuery = tostring(value or "") end
-					end,
-				})
-			end)
-		end
+	if type(petsTab.CreateInput) == "function" then
+		pcall(function()
+			petsTab:CreateInput({
+				Name = "Daycare Pets (comma-separated)",
+				Flag = "Pets_AutoDaycareQuery",
+				PlaceholderText = "cat16, dog20",
+				RemoveTextAfterFocusLost = false,
+				Callback = function(value: string)
+					if App.alive then App.autoDaycareQuery = tostring(value or "") end
+				end,
+			})
+		end)
+	end
 end
 
 local currentZoneOptions = scanZonesFromMap()
-local zoneDropdown: any = nil
 
 if farmTab and type(farmTab.CreateDropdown) == "function" then
 	pcall(function()
@@ -4370,6 +4387,8 @@ if miscTab and type(miscTab.CreateButton) == "function" then
 	end)
 end
 
+end
+
 -- Background Loops & Heartbeat Pet Position Sync
 local collectionLoop = task.spawn(function()
 	while App.alive do
@@ -4660,6 +4679,10 @@ end)
 local autoHatchLoop = task.spawn(function()
 	local alternateHatchesInFlight = 0
 	local fastHatchesInFlight = 0
+	local fastHatchLimit = 4
+	local fastHatchInterval = 0.02
+	local fastHatchSuccesses = 0
+	local fastHatchFailures = 0
 	while App.alive do
 		if not App.autoHatchEnabled and not App.proximityHatchEnabled then
 			task.wait(0.05)
@@ -4669,31 +4692,56 @@ local autoHatchLoop = task.spawn(function()
 		if isTargetFastHatchGame() then
 			local targetEggId: string? = nil
 			if App.autoHatchEnabled then
-				targetEggId = App.selectedEgg
-					if normalizeText(tostring(targetEggId or "")) == "gold snowman egg" then
-					targetEggId = "Golden Snowman Egg"
+				-- Resolve the selected normal egg to its actual Golden variant when enabled.
+				-- The fast-hatch remote receives the egg name directly, so leaving this as
+				-- App.selectedEgg silently hatches the normal egg.
+				targetEggId = resolveAutoHatchEggId()
+				if not targetEggId and App.selectedEgg ~= "" then
+					targetEggId = App.selectedEgg
+					if App.enableGoldenEggs
+						and normalizeText(tostring(targetEggId)) ~= "gold snowman egg"
+						and not string.find(normalizeText(tostring(targetEggId)), "^golden ")
+					then
+						targetEggId = "Golden " .. tostring(targetEggId)
+					end
 				end
-					if targetEggId == "" and App.fastHatchZone ~= "" then
+				if not targetEggId and App.fastHatchZone ~= "" then
 					targetEggId = resolveZoneEggId(App.fastHatchZone)
 				end
 			end
-			if targetEggId and fastHatchesInFlight < 4 then
+			if targetEggId and fastHatchesInFlight < fastHatchLimit then
 				setHatchTrackedEgg(targetEggId)
 				local eggToHatch = targetEggId
 				fastHatchesInFlight += 1
 				task.spawn(function()
-					local network = ReplicatedStorage:FindFirstChild("Network")
-					local hatchRemote = network and network:FindFirstChild("Buy Egg")
+					local hatchRemote = getBuyEggRemote()
+					local requestOk, accepted = false, false
 					if hatchRemote and hatchRemote:IsA("RemoteFunction") then
 						local idArg, arg2, arg3 = getFastHatchArgs(eggToHatch)
-						pcall(function()
-							hatchRemote:InvokeServer(idArg, arg2, arg3)
-						end)
+						requestOk, accepted = pcall(hatchRemote.InvokeServer, hatchRemote, idArg, arg2, arg3)
+					end
+
+					if requestOk and accepted == true then
+						fastHatchSuccesses += 1
+						fastHatchFailures = 0
+						if fastHatchSuccesses >= 8 then
+							fastHatchSuccesses = 0
+							fastHatchLimit = math.min(FAST_HATCH_MAX_IN_FLIGHT, fastHatchLimit + 1)
+							fastHatchInterval = math.max(0.01, fastHatchInterval * 0.9)
+						end
+					else
+						fastHatchFailures += 1
+						fastHatchSuccesses = 0
+						if fastHatchFailures >= 2 then
+							fastHatchFailures = 0
+							fastHatchLimit = math.max(2, fastHatchLimit - 1)
+							fastHatchInterval = math.min(0.1, fastHatchInterval * 1.5)
+						end
 					end
 					fastHatchesInFlight -= 1
 				end)
 			end
-				task.wait(0.05)
+				task.wait(fastHatchInterval)
 			continue
 		end
 
@@ -4730,6 +4778,40 @@ local autoHatchLoop = task.spawn(function()
 		else
 			task.wait(0.05)
 		end
+	end
+end)
+
+autoHatchOkLoop = task.spawn(function()
+	while App.alive do
+		if (game.GameId == 126524116873008 or game.PlaceId == 126524116873008)
+			and (App.autoHatchEnabled or App.proximityHatchEnabled)
+		then
+			local playerGui = localPlayer:FindFirstChildOfClass("PlayerGui")
+			local messageGui = playerGui and playerGui:FindFirstChild("Message")
+			local messageFrame = messageGui and messageGui:FindFirstChild("Frame")
+			local description = messageFrame and messageFrame:FindFirstChild("Desc")
+			local okButton = messageFrame and messageFrame:FindFirstChild("Ok")
+			if description
+				and description:IsA("TextLabel")
+				and string.find(description.Text, "You got ", 1, true)
+				and okButton
+				and okButton:IsA("GuiButton")
+				and okButton.Visible
+			then
+				local clicked = false
+				if type(firesignal) == "function" then
+					clicked = pcall(firesignal, okButton.Activated)
+				end
+				if not clicked and type(okButton.Activate) == "function" then
+					pcall(function()
+						okButton:Activate()
+					end)
+				end
+				task.wait(0.1)
+				continue
+			end
+		end
+		task.wait(0.05)
 	end
 end)
 
@@ -4998,23 +5080,199 @@ local function convertQueriedPets(machineName: string, query: string): boolean
 	return true
 end
 
-local autoGoldPetsLoop = task.spawn(function()
-	while App.alive do
-		task.wait(0.1)
-		if not App.alive or not App.autoGoldPetsEnabled then
-			continue
+local function parseDaycarePatterns(query: string): { { name: string, count: number, golden: boolean, rainbow: boolean, shiny: boolean } }?
+	local patterns: { { name: string, count: number, golden: boolean, rainbow: boolean, shiny: boolean } } = {}
+	for part in string.gmatch(query, "[^,]+") do
+		local compact = normalizeFuseName(part)
+		local namePart, countText = string.match(compact, "^(.-)(%d+)$")
+		local count = tonumber(countText)
+		if not namePart or namePart == "" or not count or count < 1 then
+			return nil
 		end
-		if App.autoGoldQuery ~= "" then convertQueriedPets("Golden", App.autoGoldQuery) end
+		local golden = false
+		local rainbow = false
+		local shiny = false
+		local changed = true
+		while changed do
+			changed = false
+			if string.sub(namePart, 1, 7) == "rainbow" then
+				rainbow = true
+				namePart = string.sub(namePart, 8)
+				changed = true
+			elseif string.sub(namePart, 1, 2) == "rb" then
+				rainbow = true
+				namePart = string.sub(namePart, 3)
+				changed = true
+			elseif string.sub(namePart, 1, 6) == "golden" then
+				golden = true
+				namePart = string.sub(namePart, 7)
+				changed = true
+			elseif string.sub(namePart, 1, 5) == "shiny" then
+				shiny = true
+				namePart = string.sub(namePart, 6)
+				changed = true
+			elseif string.sub(namePart, 1, 1) == "g" then
+				golden = true
+				namePart = string.sub(namePart, 2)
+				changed = true
+			end
+		end
+		if namePart == "" then return nil end
+		table.insert(patterns, {
+			name = namePart,
+			count = math.floor(count),
+			golden = golden,
+			rainbow = rainbow,
+			shiny = shiny,
+		})
+	end
+	return #patterns > 0 and patterns or nil
+end
+
+local function getDaycareRemainingSlots(data: any, lib: any): number
+	if type(data) ~= "table" or type(lib) ~= "table" then
+		return 0
+	end
+	local queue = if lib.Shared and lib.Shared.IsHardcore
+		then data.DaycareHardcoreQueue
+		else data.DaycareQueue
+	local tier = tonumber(data.DaycareTier) or 0
+	local maxSlots = 0
+	if lib.Shared and type(lib.Shared.DaycareComputeSlotsForTier) == "function" then
+		local ok, result = pcall(lib.Shared.DaycareComputeSlotsForTier, tier)
+		if ok then maxSlots = tonumber(result) or 0 end
+	end
+	return math.max(0, maxSlots - (type(queue) == "table" and #queue or 0))
+end
+
+local function getDaycarePetIds(query: string): ({ string }?, string?)
+	local patterns = parseDaycarePatterns(query)
+	if not patterns then
+		return nil, "Use comma-separated patterns like cat16, dog20"
+	end
+
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	local directory = lib and lib.Directory and lib.Directory.Pets
+	if not save or type(save.Get) ~= "function" or type(directory) ~= "table" then
+		return nil, "Pet save data is unavailable"
+	end
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" or type(data.Pets) ~= "table" then
+		return nil, "Pet inventory is unavailable"
+	end
+
+	local remaining = getDaycareRemainingSlots(data, lib)
+	if remaining <= 0 then
+		return nil, "Daycare has no free slots"
+	end
+
+	local selected: { string } = {}
+	local used: { [string]: boolean } = {}
+	for _, pattern in ipairs(patterns) do
+		local found = 0
+		for _, pet in ipairs(data.Pets) do
+			if #selected >= remaining then break end
+			if type(pet) == "table" and pet.uid and not pet.l then
+				local uid = tostring(pet.uid)
+				local petData = directory[pet.id]
+				if not used[uid] and type(petData) == "table"
+					and not petData.huge and not petData.titanic
+					and not petData.isGift and petData.companionEnchantLevel == nil
+					and (pet.g == true) == pattern.golden
+					and (pet.r == true) == pattern.rainbow
+					and (pet.sh == true) == pattern.shiny
+					and normalizeFuseName(petData.name or petData.displayName or pet.id) == pattern.name
+				then
+					table.insert(selected, uid)
+					used[uid] = true
+					found += 1
+				end
+			end
+		end
+		if found < pattern.count then
+			return nil, "Only " .. tostring(found) .. "/" .. tostring(pattern.count)
+				.. " available for " .. tostring(pattern.name)
+		end
+	end
+	return selected, nil
+end
+
+local function enrollDaycarePets(query: string): boolean
+	local petIds, errorMessage = getDaycarePetIds(query)
+	if not petIds then
+		warn("Auto Daycare: " .. tostring(errorMessage))
+		return false
+	end
+	local remote = getNetworkRemote("Daycare: Enroll")
+	if not remote then
+		warn("Auto Daycare: Daycare Enroll remote could not be resolved")
+		return false
+	end
+	local ok, success, response = pcall(remote.InvokeServer, remote, petIds)
+	if not ok or success ~= true then
+		warn("Auto Daycare enroll failed:", response or success or "no server response")
+		return false
+	end
+	task.wait(0.5)
+	return true
+end
+
+local function daycareHasReadyPet(): boolean
+	local lib = getLibrary()
+	local save = lib and lib.Save
+	if not save or type(save.Get) ~= "function" then return false end
+	local ok, data = pcall(save.Get)
+	if not ok or type(data) ~= "table" then return false end
+	local queue = if lib.Shared and lib.Shared.IsHardcore
+		then data.DaycareHardcoreQueue
+		else data.DaycareQueue
+	if type(queue) ~= "table" or not lib.Shared
+		or type(lib.Shared.DaycareComputeRemainingTime) ~= "function" then
+		return false
+	end
+	for _, entry in ipairs(queue) do
+		local timeOk, remaining = pcall(lib.Shared.DaycareComputeRemainingTime, data, entry)
+		if timeOk and (tonumber(remaining) or 1) <= 0 then
+			return true
+		end
+	end
+	return false
+end
+
+local function claimDaycare(): boolean
+	local remote = getNetworkRemote("Daycare: Claim")
+	if not remote then
+		warn("Auto Daycare: Daycare Claim remote could not be resolved")
+		return false
+	end
+	local ok, success, response = pcall(remote.InvokeServer, remote, nil)
+	if not ok or success ~= true then
+		warn("Auto Daycare claim failed:", response or success or "no server response")
+		return false
+	end
+	return true
+end
+
+local autoDaycareLoop = task.spawn(function()
+	while App.alive do
+		if App.autoDaycareEnabled and App.autoDaycareQuery ~= "" then
+			enrollDaycarePets(App.autoDaycareQuery)
+			task.wait(0.75)
+		else
+			task.wait(0.25)
+		end
 	end
 end)
 
-local autoRainbowPetsLoop = task.spawn(function()
+local autoClaimDaycareLoop = task.spawn(function()
 	while App.alive do
-		task.wait(0.1)
-		if not App.alive or not App.autoRainbowPetsEnabled then
-			continue
+		if App.autoClaimDaycareEnabled and daycareHasReadyPet() then
+			claimDaycare()
+			task.wait(0.75)
+		else
+			task.wait(1)
 		end
-		if App.autoRainbowQuery ~= "" then convertQueriedPets("Rainbow", App.autoRainbowQuery) end
 	end
 end)
 
@@ -5136,7 +5394,9 @@ local function getFusePetIds(query: string): any
 					local rarity = type(petData) == "table" and petData.rarity
 					local excluded = type(petData) == "table"
 						and (petData.isPremium or rarity == "Event" or rarity == "Exclusive"
-							or rarity == "Secret" or rarity == "Mythical" or petData.isGift)
+							or rarity == "Secret" or rarity == "Mythical" or petData.isGift
+							or petData.ReleaseBlocked or petData.huge or petData.titanic
+							or petData.companionEnchantLevel)
 					if not used[uid]
 						and not excluded
 						and type(petData) == "table"
@@ -5167,7 +5427,9 @@ local function getFusePetIds(query: string): any
 						local rarity = type(petData) == "table" and petData.rarity
 						local excluded = type(petData) == "table"
 							and (petData.isPremium or rarity == "Event" or rarity == "Exclusive"
-							or rarity == "Secret" or rarity == "Mythical" or petData.isGift)
+							or rarity == "Secret" or rarity == "Mythical" or petData.isGift
+							or petData.ReleaseBlocked or petData.huge or petData.titanic
+							or petData.companionEnchantLevel)
 						if not used[uid]
 							and not excluded
 							and type(petData) == "table"
@@ -5195,7 +5457,9 @@ local function getFusePetIds(query: string): any
 				local rarity = type(petData) == "table" and petData.rarity
 				local excluded = type(petData) == "table"
 					and (petData.isPremium or rarity == "Event" or rarity == "Exclusive"
-						or rarity == "Secret" or rarity == "Mythical" or petData.isGift)
+						or rarity == "Secret" or rarity == "Mythical" or petData.isGift
+						or petData.ReleaseBlocked or petData.huge or petData.titanic
+						or petData.companionEnchantLevel)
 				if not used[uid] and not excluded and type(petData) == "table" then
 					local petName = normalizeFuseName(petData.name or petData.displayName or pet.id)
 					if petName == pattern.baseName
@@ -5302,28 +5566,26 @@ local function fuseMatchingPets(query: string): boolean
 		warn("Auto Fuse: " .. tostring(errorMessage))
 		return false
 	end
-	if isAlternateThingsVersion() then
-		if fuseThroughNativeGui(petIds) then
+
+	local networkError: any = nil
+	local fuseRemote = getNetworkRemote("Fuse Pets")
+	if fuseRemote then
+		local ok, success, response = pcall(
+			fuseRemote.InvokeServer,
+			fuseRemote,
+			petIds
+		)
+		if ok and success == true then
 			task.wait(0.5)
 			return true
 		end
-		warn("Auto Fuse: native Fuse Pets UI could not be activated")
-		return false
+		networkError = response or success or "no server confirmation"
 	else
-		local lib = getLibrary()
-		local network = lib and lib.Network
-		if not network or type(network.Invoke) ~= "function" then
-			warn("Auto Fuse: Fuse Pets network is unavailable")
-			return false
-		end
-		local ok, success, response = pcall(network.Invoke, "Fuse Pets", petIds)
-		if not ok or success ~= true then
-			warn("Auto Fuse failed or was rejected:", response or success or "no server confirmation")
-			return false
-		end
-		task.wait(0.5)
-		return true
+		networkError = "Fuse Pets remote could not be resolved"
 	end
+
+	warn("Auto Fuse failed or was rejected:", networkError)
+	return false
 end
 
 local autoFuseLoop = task.spawn(function()
@@ -5544,10 +5806,11 @@ App.onCleanup(function()
 	pcall(task.cancel, autoTripleDamageLoop)
 	pcall(task.cancel, autoClaimPlaytimeLoop)
 	pcall(task.cancel, autoHatchLoop)
+	pcall(task.cancel, autoHatchOkLoop)
 	pcall(task.cancel, autoExclusiveEggLoop)
 	pcall(task.cancel, autoEnchantLoop)
-	pcall(task.cancel, autoGoldPetsLoop)
-	pcall(task.cancel, autoRainbowPetsLoop)
+	pcall(task.cancel, autoDaycareLoop)
+	pcall(task.cancel, autoClaimDaycareLoop)
 	pcall(task.cancel, autoFuseLoop)
 	pcall(task.cancel, statsLoop)
 
